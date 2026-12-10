@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import html
 
-from aiogram import Bot, F, Router
-from aiogram.enums import ChatMemberStatus
+from aiogram import F, Router
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -354,21 +353,20 @@ async def admin_remove(query: CallbackQuery, callback_data: Cfm, ctx: AppContext
 
 # ---- group (owner only) -----------------------------------------------------------
 @router.callback_query(Set.filter(F.act.in_({"group", "group_check"})))
-async def group_info(
-    query: CallbackQuery, callback_data: Set, bot: Bot, ctx: AppContext, lang: str, role: Role
-) -> None:
+async def group_info(query: CallbackQuery, callback_data: Set, ctx: AppContext, lang: str, role: Role) -> None:
     if role != Role.OWNER:
         await query.answer(t(lang, "access_denied"), show_alert=True)
         return
     chat_id = ctx.settings.group_chat_id
     note = ""
     if callback_data.act == "group_check" and chat_id is not None:
-        try:
-            me = await bot.get_chat_member(chat_id, bot.id)
-            ok = me.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
-            note = t(lang, "group_check_ok" if ok else "group_bot_not_admin")
-        except Exception:
-            note = t(lang, "group_check_failed")
+        check = await ctx.gateway.check_group(chat_id)
+        if check.problem == "chat_migrated" and check.new_chat_id is not None:
+            ctx.settings.set("group_chat_id", str(check.new_chat_id), query.from_user.id)
+            ctx.audit.log(query.from_user.id, "group_migrated", f"chat:{check.new_chat_id}")
+            chat_id = check.new_chat_id
+            check = await ctx.gateway.check_group(chat_id)
+        note = t(lang, "group_check_ok") if check.ok else t(lang, f"group_problem_{check.problem}")
     b = InlineKeyboardBuilder()
     b.button(text=t(lang, "btn_group_check"), callback_data=Set(act="group_check"))
     b.adjust(1)

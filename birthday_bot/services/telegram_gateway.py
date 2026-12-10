@@ -14,6 +14,7 @@ machine can reason about:
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from aiogram import Bot
@@ -67,12 +68,34 @@ class MembershipCheck:
         return f"MembershipCheck({self.status}, {self.reason!r})"
 
 
+@dataclass(frozen=True)
+class GroupCheck:
+    """Whether the bot can publish in the corporate group, and why not.
+
+    ``problem`` codes: "" (all good), ``bot_not_admin`` (can post, but Telegram will not report
+    members leaving), ``bot_cannot_post``, ``bot_not_member``, ``chat_not_found``,
+    ``chat_migrated``, ``api_unavailable``.
+    """
+
+    can_post: bool
+    is_admin: bool
+    problem: str = ""
+    title: str = ""
+    new_chat_id: int | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.can_post and self.is_admin
+
+
 class TelegramGateway(Protocol):
     async def send_message(self, chat_id: int, html: str, reply_markup: Any = None) -> int: ...
 
     async def send_photo(self, chat_id: int, file_id: str, caption_html: str | None) -> int: ...
 
     async def membership(self, chat_id: int, user_id: int) -> MembershipCheck: ...
+
+    async def check_group(self, chat_id: int) -> GroupCheck: ...
 
 
 _NOT_MEMBER_HINTS = ("user not found", "participant_id_invalid", "member not found", "user_not_participant")
@@ -82,6 +105,34 @@ _CONFIG_HINTS = ("chat not found", "bot is not a member", "chat_admin_required",
 class AiogramGateway:
     def __init__(self, bot: Bot) -> None:
         self.bot = bot
+
+    async def check_group(self, chat_id: int) -> GroupCheck:
+        """Ask Telegram whether the bot is in the group and allowed to post there."""
+        try:
+            chat = await self.bot.get_chat(chat_id)
+            me = await self.bot.get_chat_member(chat_id, self.bot.id)
+        except TelegramMigrateToChat as exc:
+            return GroupCheck(False, False, "chat_migrated", new_chat_id=exc.migrate_to_chat_id)
+        except TelegramBadRequest as exc:
+            text = str(exc.message).lower()
+            problem = "chat_not_found" if "chat not found" in text else "bot_not_member"
+            return GroupCheck(False, False, problem)
+        except (TelegramForbiddenError, TelegramUnauthorizedError, TelegramNotFound):
+            return GroupCheck(False, False, "bot_not_member")
+        except (TelegramRetryAfter, TelegramNetworkError, TelegramServerError):
+            return GroupCheck(False, False, "api_unavailable")
+        title = chat.title or ""
+        status = str(me.status)
+        if status in (ChatMemberStatus.CREATOR, ChatMemberStatus.ADMINISTRATOR):
+            return GroupCheck(True, True, "", title)
+        if status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
+            return GroupCheck(False, False, "bot_not_member", title)
+        if status == ChatMemberStatus.RESTRICTED:
+            can_post = bool(getattr(me, "is_member", False)) and bool(getattr(me, "can_send_messages", False))
+        else:  # ordinary member: the group's default permissions apply
+            permissions = getattr(chat, "permissions", None)
+            can_post = permissions is None or permissions.can_send_messages is not False
+        return GroupCheck(can_post, False, "bot_not_admin" if can_post else "bot_cannot_post", title)
 
     @staticmethod
     def make_bot(token: str) -> Bot:
@@ -144,6 +195,8 @@ def _classify_send_error(exc: Exception) -> Exception:
         text = str(exc.message).lower()
         if "chat not found" in text:
             return NotDeliveredError("chat_not_found", retryable=False)
+        if "not enough rights" in text or "have no rights" in text or "chat_write_forbidden" in text:
+            return NotDeliveredError("no_rights", retryable=False)
         if "wrong file" in text or "file identifier" in text:
             return NotDeliveredError("bad_image", retryable=False)
         return NotDeliveredError("bad_request", retryable=False)

@@ -2,100 +2,20 @@
 
 from __future__ import annotations
 
-import itertools
-from datetime import UTC, datetime
-from typing import Any
-
 import pytest
-from aiogram import Bot
-from aiogram.client.session.base import BaseSession
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetChatMember, SendMessage, TelegramMethod
-from aiogram.types import CallbackQuery, Chat, ChatMemberMember, Message, Update, User
 
 from birthday_bot.bot.app import build_dispatcher
 from birthday_bot.bot.callbacks import Cfm, Emp, Nav, Set, now_minutes
 from birthday_bot.i18n import t
-from tests.conftest import FAKE_TOKEN, GROUP_ID, OWNER_ID, add_employee
+from tests.conftest import GROUP_ID, OWNER_ID, add_employee
+from tests.tg_harness import TG
 
-BOT_ID = 123456789
 STRANGER = 777
-_ids = itertools.count(1)
-
-
-class RecordingSession(BaseSession):
-    """Answers every Bot API call locally and records it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls: list[TelegramMethod[Any]] = []
-
-    async def make_request(self, bot: Bot, method: TelegramMethod[Any], timeout: int | None = None) -> Any:  # noqa: ASYNC109 (aiogram signature)
-        self.calls.append(method)
-        if isinstance(method, (SendMessage, EditMessageText)):
-            return Message(
-                message_id=next(_ids),
-                date=datetime.now(UTC),
-                chat=Chat(id=int(method.chat_id or 0), type="private"),
-                text=method.text,
-            )
-        if isinstance(method, GetChatMember):
-            return ChatMemberMember(user=User(id=BOT_ID, is_bot=True, first_name="bot"))
-        return True
-
-    async def close(self) -> None:
-        return None
-
-    async def stream_content(self, *args: Any, **kwargs: Any) -> Any:  # pragma: no cover
-        raise NotImplementedError
-
-    def texts(self) -> list[str]:
-        return [m.text for m in self.calls if isinstance(m, (SendMessage, EditMessageText))]
-
-    def alerts(self) -> list[str]:
-        return [m.text or "" for m in self.calls if isinstance(m, AnswerCallbackQuery)]
 
 
 @pytest.fixture
 def tg(ctx):
-    session = RecordingSession()
-    bot = Bot(FAKE_TOKEN, session=session)
-    dp = build_dispatcher(ctx)
-
-    async def message(user_id: int, text: str, chat_id: int | None = None, chat_type: str = "private") -> None:
-        chat = Chat(id=chat_id or user_id, type=chat_type, title="Group" if chat_type != "private" else None)
-        msg = Message(
-            message_id=next(_ids),
-            date=datetime.now(UTC),
-            chat=chat,
-            from_user=User(id=user_id, is_bot=False, first_name="U"),
-            text=text,
-        )
-        await dp.feed_update(bot, Update(update_id=next(_ids), message=msg))
-
-    async def callback(user_id: int, data: str) -> None:
-        msg = Message(
-            message_id=next(_ids),
-            date=datetime.now(UTC),
-            chat=Chat(id=user_id, type="private"),
-            from_user=User(id=BOT_ID, is_bot=True, first_name="bot"),
-            text="old",
-        )
-        query = CallbackQuery(
-            id=str(next(_ids)),
-            from_user=User(id=user_id, is_bot=False, first_name="U"),
-            chat_instance="ci",
-            message=msg,
-            data=data,
-        )
-        await dp.feed_update(bot, Update(update_id=next(_ids), callback_query=query))
-
-    class TG:
-        pass
-
-    obj = TG()
-    obj.session, obj.message, obj.callback = session, message, callback  # type: ignore[attr-defined]
-    obj.bot = bot  # type: ignore[attr-defined]
-    return obj
+    return TG(ctx)
 
 
 async def test_owner_start_shows_admin_menu(tg, ctx):

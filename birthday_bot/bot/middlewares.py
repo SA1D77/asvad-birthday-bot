@@ -36,6 +36,10 @@ class ContextMiddleware(BaseMiddleware):
         data["ctx"] = self.ctx
         data["role"] = self.ctx.role(user_id)
         data["lang"] = self.ctx.language(user_id)
+        chat = data.get("event_chat")
+        if user_id is not None and chat is not None and chat.type == "private" and data["role"].is_admin:
+            # A private update proves the bot can message this admin again (see Notifier).
+            self.ctx.notifier.mark_reachable(user_id)
         return await handler(event, data)
 
 

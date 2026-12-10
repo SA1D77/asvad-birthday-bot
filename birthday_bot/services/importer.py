@@ -172,6 +172,12 @@ class ImportService:
             self.batches.finish(batch_id, "cancelled")
             self.audit.log(user_id, "import_cancel", f"batch:{batch_id}")
 
+    def discard(self, batch_id: int, user_id: int, status: str = "failed") -> None:
+        """Close a previewed batch that can no longer be confirmed (e.g. its preview failed)."""
+        if self._plans.pop(batch_id, None) is not None:
+            self.batches.finish(batch_id, status)
+            self.audit.log(user_id, f"import_{status}", f"batch:{batch_id}")
+
     def _expire_old(self) -> None:
         now = time.monotonic()
         for batch_id, plan in list(self._plans.items()):

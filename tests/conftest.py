@@ -18,7 +18,7 @@ from birthday_bot.db import Database
 from birthday_bot.migrations import migrate
 from birthday_bot.models import Membership
 from birthday_bot.services.gemini import GeminiClient
-from birthday_bot.services.telegram_gateway import MembershipCheck
+from birthday_bot.services.telegram_gateway import GroupCheck, MembershipCheck
 
 TZ = ZoneInfo("Asia/Tashkent")
 GROUP_ID = -1001234567890
@@ -41,6 +41,8 @@ class FakeGateway:
         self.default_membership = MembershipCheck(Membership.MEMBER)
         self.send_errors: list[Exception] = []  # raised (FIFO) for group sends
         self.membership_calls = 0
+        self.group_check = GroupCheck(True, True, "", "Corporate")
+        self.dm_errors: dict[int, Exception] = {}  # user_id -> error for direct messages
         self._next_id = 100
 
     async def send_message(self, chat_id: int, html: str, reply_markup: Any = None) -> int:
@@ -49,6 +51,8 @@ class FakeGateway:
                 raise self.send_errors.pop(0)
             self.group_messages.append((chat_id, html))
         else:
+            if chat_id in self.dm_errors:
+                raise self.dm_errors[chat_id]
             self.direct_messages.append((chat_id, html))
         self._next_id += 1
         return self._next_id
@@ -59,6 +63,9 @@ class FakeGateway:
         self.photos.append((chat_id, file_id, caption_html))
         self._next_id += 1
         return self._next_id
+
+    async def check_group(self, chat_id: int) -> GroupCheck:
+        return self.group_check
 
     async def membership(self, chat_id: int, user_id: int) -> MembershipCheck:
         self.membership_calls += 1

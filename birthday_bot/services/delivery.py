@@ -50,12 +50,18 @@ LOG = logging.getLogger(__name__)
 S = DeliveryStatus
 OPEN = tuple(s.value for s in OPEN_STATUSES)
 SENDABLE_FROM = (S.PENDING.value, S.APPROVED.value, S.DEFERRED.value, S.AWAITING_APPROVAL.value)
+# Problems with the corporate group itself, not with one employee: one alert per day, not per person.
+GROUP_REASONS = frozenset({"group_not_configured", "membership_group_config", "group_unreachable"})
+# Telegram refused a group post because of the group setup. The message was certainly NOT
+# published, so it is safe to retry within the day's window once an admin fixes the group.
+GROUP_SEND_FAILURES = frozenset({"chat_not_found", "forbidden", "no_rights"})
+GROUP_ALERT_INTERVAL = 86400
 CAPTION_LIMIT = 1024
 PAUSE_BETWEEN_MESSAGES = 1.5  # seconds; keeps well below Telegram group limits
 
 
 def backoff_minutes(reason: str, attempts: int) -> int:
-    if reason in ("unlinked", "not_member", "group_not_configured"):
+    if reason in ("unlinked", "not_member") or reason in GROUP_REASONS:
         return 30
     return int(min(30, 2 * (2 ** min(attempts, 4))))
 
@@ -259,7 +265,31 @@ class DeliveryService:
         )
         if notify_key and d.notified_reason != reason:
             self.deliveries.update_fields(d.id, notified_reason=reason)
-            await self.notifier.notify(f"defer:{d.id}:{reason}", notify_key, min_interval=0, **params)
+            if reason in GROUP_REASONS:
+                await self.notifier.notify(
+                    f"group:{reason}:{d.occasion_date}", notify_key, min_interval=GROUP_ALERT_INTERVAL, **params
+                )
+            else:
+                await self.notifier.notify(f"defer:{d.id}:{reason}", notify_key, min_interval=0, **params)
+        return ProcessResult("deferred", reason)
+
+    async def _defer_group_unreachable(self, d: Delivery, telegram_reason: str) -> ProcessResult:
+        reason = "group_unreachable"
+        self.deliveries.transition(
+            d.id,
+            from_statuses=(S.SENDING.value,),
+            to=S.DEFERRED,
+            status_reason=reason,
+            next_attempt_at=iso(self.clock.now() + timedelta(minutes=backoff_minutes(reason, d.attempts))),
+        )
+        if d.notified_reason != reason:
+            self.deliveries.update_fields(d.id, notified_reason=reason)
+            await self.notifier.notify(
+                f"group:{reason}:{d.occasion_date}",
+                "notify_group_unreachable",
+                min_interval=GROUP_ALERT_INTERVAL,
+                reason=telegram_reason,
+            )
         return ProcessResult("deferred", reason)
 
     async def _process(self, d: Delivery, *, manual: bool = False) -> ProcessResult:
@@ -347,6 +377,8 @@ class DeliveryService:
                     next_attempt_at=iso(self.clock.now() + timedelta(seconds=wait)),
                 )
                 return ProcessResult("deferred", exc.reason)
+            if exc.reason in GROUP_SEND_FAILURES:
+                return await self._defer_group_unreachable(d, exc.reason)
             self.deliveries.transition(d.id, from_statuses=(S.SENDING.value,), to=S.FAILED, status_reason=exc.reason)
             await self.notifier.notify(f"failed:{d.id}", "notify_failed", min_interval=0, name=name, reason=exc.reason)
             return ProcessResult("failed", exc.reason)

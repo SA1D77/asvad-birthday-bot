@@ -23,7 +23,7 @@ from ...services.importer import ImportError_, ImportPlan
 from ..callbacks import Cfm, Imp, is_fresh, now_minutes
 from ..middlewares import IsAdmin
 from ..states import ImportFlow
-from ..ui import answer_cb, cancel_keyboard, labels, menu_for, show, yes_no
+from ..ui import MESSAGE_LIMIT, answer_cb, cancel_keyboard, clip_lines, labels, menu_for, show, yes_no
 
 LOG = logging.getLogger(__name__)
 router = Router(name="import")
@@ -80,11 +80,10 @@ def render_preview(plan: ImportPlan, lang: str) -> str:
         lines.append(t(lang, "import_warnings", n=len(p.warnings)))
     if plan.missing:
         lines.append("\n" + t(lang, "import_missing", n=len(plan.missing)))
-    if plan.change_count == 0:
-        lines.append("\n" + t(lang, "import_nothing_to_apply"))
-    else:
-        lines.append("\n" + t(lang, "import_confirm_hint"))
-    return "\n".join(lines)[:4000]
+    footer = "\n\n" + t(lang, "import_nothing_to_apply" if plan.change_count == 0 else "import_confirm_hint")
+    # Drop whole lines if the preview is too long; slicing could cut an HTML tag or entity in half.
+    body = clip_lines(lines, t(lang, "import_preview_truncated"), MESSAGE_LIMIT - len(footer))
+    return body + footer
 
 
 def full_report(plan: ImportPlan, lang: str) -> bytes:
@@ -146,27 +145,37 @@ async def receive_file(message: Message, bot: Bot, ctx: AppContext, lang: str, r
             t(lang, "import_err_file_too_large", mb=ctx.config.max_upload_mb), reply_markup=menu_for(lang, role)
         )
         return
-    status = await message.answer(t(lang, "import_processing"), reply_markup=menu_for(lang, role))
+    # This status line carries the main-menu *reply* keyboard (it replaces the one-time
+    # "Cancel" keyboard shown while waiting for the file). Telegram never allows editing a
+    # message sent with a reply keyboard ("message can't be edited"), so every result below
+    # is sent as a NEW message instead of being edited into this one.
+    await message.answer(t(lang, "import_processing"), reply_markup=menu_for(lang, role))
     buffer = io.BytesIO()
     try:
         await bot.download(doc, destination=buffer, timeout=60)
         data = buffer.getvalue()
         result = await ctx.importer.parse(data, ctx.delivery.now_local().date())
     except SpreadsheetError as exc:
-        await status.edit_text(t(lang, f"import_err_{exc.code}", mb=ctx.config.max_upload_mb))
+        await message.answer(t(lang, f"import_err_{exc.code}", mb=ctx.config.max_upload_mb))
         return
     except Exception:
         LOG.exception("Excel import failed before preview")
-        await status.edit_text(t(lang, "import_err_file_corrupt"))
+        await message.answer(t(lang, "import_err_file_corrupt"))
         return
     finally:
         buffer.close()  # drop the uploaded bytes from memory
+    if not result.records and not result.errors and not result.conflicts:
+        await message.answer(t(lang, "import_err_no_headers"))
+        return  # nothing to preview: no import batch is created
     plan = ctx.importer.build_plan(result, message.from_user.id, name)
     ctx.audit.log(message.from_user.id, "import_preview", f"batch:{plan.batch_id}", **plan.stats())
-    if not result.records and not result.errors and not result.conflicts:
-        await status.edit_text(t(lang, "import_err_no_headers"))
-        return
-    await status.edit_text(render_preview(plan, lang), reply_markup=preview_markup(plan, lang))
+    try:
+        await message.answer(render_preview(plan, lang), reply_markup=preview_markup(plan, lang))
+    except Exception:
+        # Without a delivered preview nobody can confirm this batch: close it so it can never be
+        # applied, then let the error handler report the failure. The database is untouched.
+        ctx.importer.discard(plan.batch_id, message.from_user.id, "failed")
+        raise
 
 
 @router.message(F.text, ImportFlow.waiting_file)

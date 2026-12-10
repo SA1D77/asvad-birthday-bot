@@ -11,7 +11,7 @@ from __future__ import annotations
 import html
 import logging
 
-from aiogram import Bot, F, Router
+from aiogram import F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.filters import Command
 from aiogram.types import ChatMemberUpdated, Message
@@ -31,17 +31,17 @@ def _is_configured_group(ctx: AppContext, chat_id: int) -> bool:
 
 
 @router.message(Command("setgroup"))
-async def set_group(message: Message, bot: Bot, ctx: AppContext, role: Role, lang: str) -> None:
+async def set_group(message: Message, ctx: AppContext, role: Role, lang: str) -> None:
     if role != Role.OWNER or message.from_user is None:
         return  # silently ignore: do not reveal anything in the group
     chat = message.chat
-    me = await bot.get_chat_member(chat.id, bot.id)
     ctx.settings.set("group_chat_id", str(chat.id), message.from_user.id)
     ctx.settings.set("group_title", (chat.title or "")[:255], message.from_user.id)
     ctx.audit.log(message.from_user.id, "group_set", f"chat:{chat.id}")
-    is_admin = me.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
     await message.reply(t(lang, "group_bound_short"))
-    hint = "" if is_admin else "\n\n" + t(lang, "group_bot_not_admin")
+    # Diagnose right away so the owner learns about missing rights now, not on someone's birthday.
+    check = await ctx.gateway.check_group(chat.id)
+    hint = "" if check.ok else "\n\n" + t(lang, f"group_problem_{check.problem}")
     await ctx.notifier.notify(
         f"group_set:{chat.id}",
         "group_bound_private",

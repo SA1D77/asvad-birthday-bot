@@ -9,7 +9,7 @@ import time
 from aiogram import F, Router
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ...context import AppContext
@@ -120,7 +120,7 @@ async def search_run(message: Message, ctx: AppContext, lang: str, role: Role, s
 
 
 # ---- card ------------------------------------------------------------------------------
-def card_markup(ctx: AppContext, emp_id: int, lang: str) -> object:
+def card_markup(ctx: AppContext, emp_id: int, lang: str) -> InlineKeyboardMarkup:
     e = ctx.employees.get(emp_id)
     b = InlineKeyboardBuilder()
     if e is None:

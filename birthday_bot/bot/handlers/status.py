@@ -27,6 +27,15 @@ def _fmt(ctx: AppContext, value: str | None) -> str:
 
 
 def status_text(ctx: AppContext, lang: str) -> str:
+    text = _base_status(ctx, lang)
+    unreachable = ctx.notifier.unreachable()
+    if unreachable:
+        ids = ", ".join(f"<code>{uid}</code>" for uid in sorted(unreachable))
+        text += "\n\n" + t(lang, "status_unreachable", ids=ids)
+    return text
+
+
+def _base_status(ctx: AppContext, lang: str) -> str:
     c = ctx.employees.counts()
     uptime = timedelta(seconds=int(time.monotonic() - ctx.started_monotonic))
     next_run = ctx.delivery.next_run()

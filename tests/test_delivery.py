@@ -198,7 +198,7 @@ async def test_definitely_not_sent_is_retried(ctx, gateway, clock):
 
 async def test_permanent_failure_marks_failed(ctx, gateway, clock):
     emp = add_employee(ctx, "Сотрудник Сеть", 10, 12, link_user=500)
-    gateway.send_errors.append(NotDeliveredError("forbidden", retryable=False))
+    gateway.send_errors.append(NotDeliveredError("bad_request", retryable=False))
     enable(ctx)
     clock.set(local(2026, 12, 10, 9, 0))
     await ctx.delivery.tick()

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import html
-from typing import Any
+import logging
+import re
 
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
@@ -23,7 +24,21 @@ from ..i18n import LANGUAGES, t
 from ..models import Delivery, Employee, Role
 from .callbacks import Dlv, Nav
 
+LOG = logging.getLogger(__name__)
+
 PAGE_SIZE = 10
+# Telegram allows 4096 characters per text message; keep a margin for the parsed entities.
+MESSAGE_LIMIT = 4000
+
+# Telegram error texts meaning "this message cannot be edited" (as opposed to a bad new text).
+# A message sent with a reply keyboard (ReplyKeyboardMarkup / ReplyKeyboardRemove) can never be
+# edited; messages older than 48 h or already deleted cannot be either.
+_NOT_EDITABLE_HINTS = (
+    "message can't be edited",
+    "message to edit not found",
+    "there is no text in the message to edit",
+    "message_id_invalid",
+)
 
 ADMIN_MENU_KEYS = [
     ("menu_today", "menu_upcoming"),
@@ -100,21 +115,78 @@ def pager(
     builder.row(*row)
 
 
-async def show(event: Message | CallbackQuery, text: str, markup: Any = None) -> None:
-    """Edit the originating message for callbacks, send a new one for messages."""
+def is_not_editable(exc: TelegramBadRequest) -> bool:
+    text = str(exc.message).lower()
+    return any(hint in text for hint in _NOT_EDITABLE_HINTS)
+
+
+async def edit_or_send(msg: Message, text: str, markup: InlineKeyboardMarkup | None = None) -> Message | None:
+    """Edit ``msg`` in place; if Telegram says it cannot be edited, send ``text`` as a new message.
+
+    Only use this for messages the bot sent with no keyboard or an *inline* keyboard. Any other
+    error (invalid HTML, text too long, …) is a real bug and is re-raised, never hidden.
+    Returns the message now showing ``text`` (``None`` if the content was already identical).
+    """
+    if msg.text is not None:
+        try:
+            edited = await msg.edit_text(text, reply_markup=markup)
+            return edited if isinstance(edited, Message) else msg
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc.message):
+                return None
+            if not is_not_editable(exc):
+                raise
+            LOG.info("Message cannot be edited; sending a new one instead")
+    return await msg.answer(text, reply_markup=markup)
+
+
+async def show(event: Message | CallbackQuery, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    """Edit the originating message for callbacks, send a new one for messages.
+
+    Only inline keyboards are allowed: Telegram cannot edit a message into a reply keyboard.
+    """
     if isinstance(event, CallbackQuery):
         msg = event.message
-        if isinstance(msg, Message) and msg.text is not None:
-            try:
-                await msg.edit_text(text, reply_markup=markup)
-                return
-            except TelegramBadRequest as exc:
-                if "message is not modified" in str(exc.message):
-                    return
         if isinstance(msg, Message):
-            await msg.answer(text, reply_markup=markup)
+            await edit_or_send(msg, text, markup)
         return
     await event.answer(text, reply_markup=markup)
+
+
+def clip_lines(lines: list[str], more: str, limit: int = MESSAGE_LIMIT) -> str:
+    """Join HTML lines without exceeding ``limit``, dropping whole lines (never cutting a tag).
+
+    Each element of ``lines`` must be well-formed HTML on its own. ``more`` is appended when
+    something was dropped.
+    """
+    out: list[str] = []
+    used = 0
+    budget = limit - len(more) - 1
+    for line in lines:
+        cost = len(line) + (1 if out else 0)
+        if used + cost > budget:
+            out.append(more)
+            break
+        out.append(line)
+        used += cost
+    return "\n".join(out)
+
+
+def plain_excerpt(html_text: str, limit: int) -> str:
+    """Escaped plain-text excerpt of an HTML fragment that fits in ``limit`` characters."""
+    plain = html.unescape(re.sub(r"<[^>]+>", "", html_text))
+    escaped = html.escape(plain)
+    if len(escaped) <= limit:
+        return escaped
+    parts: list[str] = []
+    used = 0
+    for ch in plain:  # escape char by char so an entity like &amp; is never split
+        piece = html.escape(ch)
+        if used + len(piece) > limit - 1:
+            break
+        parts.append(piece)
+        used += len(piece)
+    return "".join(parts) + "…"
 
 
 async def answer_cb(event: Message | CallbackQuery, text: str | None = None, alert: bool = False) -> None:
@@ -167,9 +239,16 @@ def delivery_card(ctx: AppContext, d: Delivery, e: Employee | None, lang: str) -
         lines.append(t(lang, "dlv_source", source=t(lang, f"source_{d.text_source}")))
     if d.approved_by:
         lines.append(t(lang, "dlv_approved"))
-    if d.message_text:
-        lines.append("\n" + t(lang, "dlv_text_header") + "\n\n" + d.message_text)
-    return "\n".join(lines)[:4000]
+    head = "\n".join(lines)
+    if not d.message_text:
+        return head
+    header = "\n\n" + t(lang, "dlv_text_header") + "\n\n"
+    budget = MESSAGE_LIMIT - len(head) - len(header)
+    text = d.message_text
+    if len(text) > budget:
+        # Never cut the greeting's HTML mid-tag: show an escaped plain-text excerpt instead.
+        text = plain_excerpt(text, budget)
+    return head + header + text
 
 
 def delivery_buttons(ctx: AppContext, d: Delivery, lang: str) -> InlineKeyboardMarkup:

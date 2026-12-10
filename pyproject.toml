@@ -1,6 +1,6 @@
 [project]
 name = "asvad-birthday-bot"
-version = "2.0.0"
+version = "2.0.1"
 description = "ASVAD Logistics corporate Telegram birthday bot"
 requires-python = ">=3.12"
 readme = "README.md"

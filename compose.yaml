@@ -4,7 +4,7 @@
 services:
   bot:
     build: .
-    image: asvad-birthday-bot:2.0.0
+    image: asvad-birthday-bot:2.0.1
     env_file: .env
     restart: unless-stopped
     init: true
