@@ -1,0 +1,43 @@
+[project]
+name = "asvad-birthday-bot"
+version = "2.0.0"
+description = "ASVAD Logistics corporate Telegram birthday bot"
+requires-python = ">=3.12"
+readme = "README.md"
+license = { text = "Proprietary" }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["legacy"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "BLE", "SIM", "RUF", "ASYNC", "PL"]
+ignore = [
+    "PLR0913", "PLR0912", "PLR0915", "PLR0911", "PLR2004", "PLC0415", "RUF001", "RUF002", "RUF003",
+    "S101", "S311", "BLE001", "SIM105", "PLW0603", "RUF012", "PLR0917",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "PL", "B", "BLE", "RUF", "E501"]
+"birthday_bot/i18n.py" = ["E501"]
+"birthday_bot/services/greetings.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+disallow_untyped_decorators = false
+plugins = ["pydantic.mypy"]
+exclude = ["tests/", "legacy/"]
+
+[[tool.mypy.overrides]]
+module = ["openpyxl.*", "google.*"]
+ignore_missing_imports = true

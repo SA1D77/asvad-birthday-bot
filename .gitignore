@@ -1,0 +1,41 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Runtime data — may contain employee personal data
+data/
+backups/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sha256
+heartbeat
+bot.lock
+
+# Real spreadsheets must never be committed; only the generated fictional sample is allowed.
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+!examples/sample_employees.xlsx
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
