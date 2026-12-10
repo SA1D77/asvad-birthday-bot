@@ -35,14 +35,15 @@ class SingleInstanceLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(self.path, "a+")  # noqa: SIM115 - kept open for the process lifetime
         try:
-            if os.name == "posix":
-                import fcntl
-
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined,unused-ignore]
-            else:  # pragma: no cover - development on Windows
+            # sys.platform checks (not os.name) let mypy skip the other platform's branch.
+            if sys.platform == "win32":  # pragma: no cover - development on Windows
                 import msvcrt
 
                 msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             fh.close()
             raise SystemExit("Another bot instance is already running with this data directory") from exc
