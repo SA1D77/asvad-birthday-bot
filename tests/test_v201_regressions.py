@@ -86,7 +86,7 @@ async def test_import_preview_is_delivered_and_applies_only_on_confirmation(tg, 
 
     assert not [m for m in tg.session.calls if isinstance(m, EditMessageText)]
     preview, preview_id = _preview(tg)
-    assert t("ru", "import_preview_title") in preview.text
+    assert t("ru", "import_preview_title_merge") in preview.text
     assert _employee_count(ctx) == 0  # nothing written before confirmation
     assert _batches(ctx) == ["previewed"]
 
@@ -248,8 +248,8 @@ def _status(ctx, emp):
 
 
 async def test_group_send_refusal_defers_with_one_alert_and_retries_after_fix(ctx, gateway, clock):
-    a = add_employee(ctx, "Первый Именинник", 10, 12, link_user=501)
-    b = add_employee(ctx, "Второй Именинник", 10, 12, link_user=502)
+    a = add_employee(ctx, "Первый Именинник", 10, 12)
+    b = add_employee(ctx, "Второй Именинник", 10, 12)
     gateway.send_errors += [NotDeliveredError("chat_not_found", retryable=False)] * 2
     _enable(ctx)
     clock.set(local(2026, 12, 10, 9, 0))
@@ -266,7 +266,7 @@ async def test_group_send_refusal_defers_with_one_alert_and_retries_after_fix(ct
 
 
 async def test_group_refusal_until_window_closes_is_skipped_not_sent(ctx, gateway, clock):
-    a = add_employee(ctx, "Поздний Именинник", 10, 12, link_user=501)
+    a = add_employee(ctx, "Поздний Именинник", 10, 12)
     gateway.send_errors += [NotDeliveredError("no_rights", retryable=False)] * 50
     _enable(ctx)
     for hour, minute in [(9, 0), (9, 40), (10, 20), (11, 0), (16, 59), (17, 30)]:
@@ -277,7 +277,7 @@ async def test_group_refusal_until_window_closes_is_skipped_not_sent(ctx, gatewa
 
 
 async def test_other_permanent_send_errors_still_fail(ctx, gateway, clock):
-    a = add_employee(ctx, "Плохой Запрос", 10, 12, link_user=501)
+    a = add_employee(ctx, "Плохой Запрос", 10, 12)
     gateway.send_errors.append(NotDeliveredError("bad_request", retryable=False))
     _enable(ctx)
     clock.set(local(2026, 12, 10, 9, 0))
@@ -288,7 +288,7 @@ async def test_other_permanent_send_errors_still_fail(ctx, gateway, clock):
 async def test_group_not_configured_alerts_once_per_day(ctx, gateway, clock):
     ctx.settings.set("group_chat_id", "")
     for i in range(3):
-        add_employee(ctx, f"Именинник Номер{'абв'[i]}", 10, 12, link_user=600 + i)
+        add_employee(ctx, f"Именинник Номер{'абв'[i]}", 10, 12)
     _enable(ctx)
     clock.set(local(2026, 12, 10, 9, 0))
     await ctx.delivery.tick()
@@ -338,7 +338,8 @@ GET = GetChat(chat_id=GROUP_ID)
     "bot,expected",
     [
         (_GroupBot(_member("administrator")), GroupCheck(True, True, "", "Corporate")),
-        (_GroupBot(_member("member")), GroupCheck(True, False, "bot_not_admin", "Corporate")),
+        # v2.1.0: posting rights are enough, administrator status is no longer required
+        (_GroupBot(_member("member")), GroupCheck(True, False, "", "Corporate")),
         (
             _GroupBot(_member("member"), permissions=ChatPermissions(can_send_messages=False)),
             GroupCheck(False, False, "bot_cannot_post", "Corporate"),
@@ -362,12 +363,12 @@ async def test_check_group_classification(bot, expected):
     assert await AiogramGateway(bot).check_group(GROUP_ID) == expected  # type: ignore[arg-type]
 
 
-async def test_setgroup_reports_missing_admin_rights_to_owner(tg, ctx, gateway):
-    gateway.group_check = GroupCheck(True, False, "bot_not_admin", "Corporate")
+async def test_setgroup_reports_missing_posting_rights_to_owner(tg, ctx, gateway):
+    gateway.group_check = GroupCheck(False, False, "bot_cannot_post", "Corporate")
     await tg.message(OWNER_ID, "/setgroup", chat_id=GROUP_ID - 1, chat_type="supergroup")
     assert ctx.settings.group_chat_id == GROUP_ID - 1
     owner_texts = [text for uid, text in gateway.direct_messages if uid == OWNER_ID]
-    assert any(t("ru", "group_problem_bot_not_admin") in text for text in owner_texts)
+    assert any(t("ru", "group_problem_bot_cannot_post") in text for text in owner_texts)
 
 
 async def test_settings_group_check_shows_precise_problem_and_is_owner_only(tg, ctx, gateway):

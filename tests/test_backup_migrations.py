@@ -6,7 +6,7 @@ import pytest
 from birthday_bot.db import Database
 from birthday_bot.migrations import MIGRATIONS, Migration, current_version, migrate
 from birthday_bot.services.backup import BackupError, verify_backup_file
-from tests.conftest import OWNER_ID, add_employee
+from tests.conftest import add_employee
 
 
 def test_backup_create_verify_and_restore(ctx, clock):
@@ -98,7 +98,7 @@ def test_backup_hook_called_before_migration(tmp_path):
     db.open()
     calls = []
     migrate(db, before=lambda pending: calls.append([m.version for m in pending]))
-    assert calls == [[1]]
+    assert calls == [[m.version for m in MIGRATIONS]]
     db.close()
 
 
@@ -138,8 +138,6 @@ async def test_legacy_v1_database_is_converted(tmp_path, config, gateway, clock)
     assert ctx.settings.get_bool("auto_enabled")
     assert db.scalar("SELECT name FROM sqlite_master WHERE name LIKE 'legacy_%'") is None
     # the employee already congratulated by v1 this year must not be congratulated again
-    emp = ctx.employees.find_by_name_key("test name")[0]
-    ctx.links.link(emp.id, 500, "admin", OWNER_ID)
     clock.set(local(2026, 12, 10, 11, 0))
     await ctx.delivery.tick()
     assert gateway.group_messages == []

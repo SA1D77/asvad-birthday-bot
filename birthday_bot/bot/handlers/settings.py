@@ -13,7 +13,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from ...context import AppContext
 from ...i18n import t
 from ...models import Role
-from ..callbacks import Cfm, Lang, Set, is_fresh, now_minutes
+from ..callbacks import Cfm, Dbm, Lang, Set, is_fresh, now_minutes
 from ..middlewares import IsAdmin
 from ..states import AddAdmin, AddImage, SettingInput
 from ..ui import answer_cb, back_button, cancel_keyboard, labels, menu_for, pick_user_keyboard, show, yes_no
@@ -27,7 +27,6 @@ CHOICES: dict[str, tuple[str, ...]] = {
     "message_language": ("ru", "uz", "ru_uz"),
     "feb29_policy": ("feb28", "mar1", "skip"),
     "recovery_window_hours": ("2", "4", "6", "8", "12"),
-    "unlinked_alert_days": ("0", "3", "7", "14"),
     "backup_retention_days": ("7", "14", "30", "60", "90"),
 }
 INPUTS = ("send_time", "signature_ru", "signature_uz", "backup_time")
@@ -59,7 +58,6 @@ async def settings_menu(
         "message_language",
         "feb29_policy",
         "recovery_window_hours",
-        "unlinked_alert_days",
     ):
         label = t(lang, f"set_{key}", value=_value_label(lang, key, s.get(key)))
         act = "toggle" if key in TOGGLES else "input" if key in INPUTS else "choose"
@@ -73,6 +71,7 @@ async def settings_menu(
     if role == Role.OWNER:
         b.button(text=t(lang, "set_admins"), callback_data=Set(act="admins"))
         b.button(text=t(lang, "set_group"), callback_data=Set(act="group"))
+        b.button(text=t(lang, "set_database"), callback_data=Dbm(act="home"))
         b.button(
             text=t(lang, "set_backup_retention_days", value=s.get("backup_retention_days")),
             callback_data=Set(act="choose", val="backup_retention_days"),

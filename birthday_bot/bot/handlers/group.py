@@ -1,9 +1,7 @@
-"""Corporate group events: binding the group, membership tracking, migration.
+"""Corporate group events: binding the group, supergroup migration, the bot's own status.
 
-The Bot API cannot list all members of an existing group. Membership is
-therefore tracked from ``chat_member`` updates (bot must be an administrator),
-join/leave service messages, and explicit ``getChatMember`` checks right
-before each publication.
+The bot only publishes congratulations in the group. It does not track or check employees'
+membership (v2.1.0): the HR spreadsheet is the single source of who is congratulated.
 """
 
 from __future__ import annotations
@@ -19,7 +17,6 @@ from aiogram.types import ChatMemberUpdated, Message
 from ...context import AppContext
 from ...i18n import t
 from ...models import Role
-from ...services.telegram_gateway import membership_from_status
 
 LOG = logging.getLogger(__name__)
 router = Router(name="group")
@@ -60,33 +57,6 @@ async def migrated(message: Message, ctx: AppContext) -> None:
         LOG.info("Configured group migrated to a supergroup")
 
 
-@router.message(F.new_chat_members)
-async def joined(message: Message, ctx: AppContext) -> None:
-    if not _is_configured_group(ctx, message.chat.id):
-        return
-    for user in message.new_chat_members or []:
-        employee_id = ctx.linking.on_member_event(user.id, True)
-        if employee_id is not None:
-            ctx.delivery.reschedule_now(employee_id)
-
-
-@router.message(F.left_chat_member)
-async def left(message: Message, ctx: AppContext) -> None:
-    if _is_configured_group(ctx, message.chat.id) and message.left_chat_member:
-        ctx.linking.on_member_event(message.left_chat_member.id, False)
-
-
-@router.chat_member()
-async def member_update(event: ChatMemberUpdated, ctx: AppContext) -> None:
-    if not _is_configured_group(ctx, event.chat.id):
-        return
-    new = event.new_chat_member
-    is_member = membership_from_status(str(new.status), getattr(new, "is_member", None)).value == "member"
-    employee_id = ctx.linking.on_member_event(new.user.id, is_member)
-    if employee_id is not None and is_member:
-        ctx.delivery.reschedule_now(employee_id)
-
-
 @router.my_chat_member()
 async def bot_status_changed(event: ChatMemberUpdated, ctx: AppContext) -> None:
     if not _is_configured_group(ctx, event.chat.id):
@@ -94,7 +64,5 @@ async def bot_status_changed(event: ChatMemberUpdated, ctx: AppContext) -> None:
     status = event.new_chat_member.status
     if status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
         await ctx.notifier.notify("bot_removed", "notify_bot_removed", owners_only=True, min_interval=0)
-    elif status == ChatMemberStatus.RESTRICTED or (
-        status == ChatMemberStatus.MEMBER and event.old_chat_member.status == ChatMemberStatus.ADMINISTRATOR
-    ):
-        await ctx.notifier.notify("bot_demoted", "group_bot_not_admin", owners_only=True, min_interval=0)
+    elif status == ChatMemberStatus.RESTRICTED and not getattr(event.new_chat_member, "can_send_messages", True):
+        await ctx.notifier.notify("bot_restricted", "notify_bot_restricted", owners_only=True, min_interval=0)

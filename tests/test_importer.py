@@ -6,9 +6,9 @@ from tests.conftest import OWNER_ID, add_employee, make_workbook
 HDR = ["ФИО", "Дата рождения"]
 
 
-async def preview(ctx, rows, user=OWNER_ID):
+async def preview(ctx, rows, user=OWNER_ID, mode="merge"):
     result = await ctx.importer.parse(make_workbook({"S": [HDR, *rows]}), ctx.delivery.now_local().date())
-    return ctx.importer.build_plan(result, user, "test.xlsx")
+    return ctx.importer.build_plan(result, user, "test.xlsx", mode)
 
 
 async def test_import_confirmation_adds_employees_and_creates_backup(ctx):
@@ -38,36 +38,38 @@ async def test_other_user_cannot_apply_plan(ctx):
         await ctx.importer.apply(plan.batch_id, 999)
 
 
-async def test_date_update_preserves_telegram_link_and_history(ctx):
-    emp_id = add_employee(ctx, "Примеров Даврон", 1, 1, link_user=555)
+async def test_date_update_preserves_history(ctx):
+    emp_id = add_employee(ctx, "Примеров Даврон", 1, 1)
     ctx.deliveries.ensure(emp_id, "2026-01-01")
     plan = await preview(ctx, [["ПРИМЕРОВ ДАВРОН", "02.02.1990"]])
     assert len(plan.date_changes) == 1
     await ctx.importer.apply(plan.batch_id, OWNER_ID)
     emp = ctx.employees.get(emp_id)
     assert (emp.birth_day, emp.birth_month) == (2, 2)
-    assert emp.telegram_user_id == 555  # link preserved (same row id)
+    assert emp.id == emp_id  # updated in place, not re-created
     assert ctx.deliveries.for_employee_year(emp_id, 2026) is not None  # history preserved
 
 
 async def test_missing_employees_are_never_deleted(ctx):
     for i, name in enumerate(["Один Первый", "Два Второй", "Три Третий"], start=1):
         add_employee(ctx, name, i, 1)
-    plan = await preview(ctx, [["Один Первый", "01.01.1990"]])
+    plan = await preview(ctx, [["Один Первый", "01.01.1990"]])  # merge mode
     assert len(plan.missing) == 2
-    assert not plan.can_deactivate_missing  # 2/3 missing -> looks incomplete
+    assert plan.deactivate == []  # merge mode never deactivates anyone
     await ctx.importer.apply(plan.batch_id, OWNER_ID)
     assert ctx.employees.counts()["active"] == 3
+    assert len(ctx.employees.all(active=None)) == 3
 
 
-async def test_deactivate_missing_requires_plausible_file(ctx):
+async def test_replace_mode_deactivates_missing_without_deleting(ctx):
     for i, name in enumerate(["Один Первый", "Два Второй", "Три Третий"], start=1):
         add_employee(ctx, name, i, 1)
-    plan = await preview(ctx, [["Один Первый", "01.01.1990"], ["Два Второй", "02.01.1990"]])
-    assert plan.can_deactivate_missing
-    outcome = await ctx.importer.apply(plan.batch_id, OWNER_ID, deactivate_missing=True)
-    assert outcome.deactivated == 1
-    assert ctx.employees.counts() == {**ctx.employees.counts(), "active": 2, "inactive": 1}
+    plan = await preview(ctx, [["Один Первый", "01.01.1990"], ["Два Второй", "02.01.1990"]], mode="replace")
+    assert [e.full_name for e in plan.deactivate] == ["Три Третий"]
+    outcome = await ctx.importer.apply(plan.batch_id, OWNER_ID)
+    assert outcome.deactivated == 1 and outcome.backup_file
+    assert ctx.employees.counts() == {"active": 2, "inactive": 1}
+    assert len(ctx.employees.all(active=None)) == 3  # nobody deleted
 
 
 async def test_transaction_rollback_on_failure(ctx, monkeypatch):

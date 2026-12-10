@@ -15,6 +15,7 @@ from .callbacks import Dlv
 from .handlers import (
     backups,
     common,
+    database,
     deliveries,
     employees,
     fallback,
@@ -63,6 +64,7 @@ def build_dispatcher(ctx: AppContext) -> Dispatcher:
         settings.router,
         status.router,
         backups.router,
+        database.router,
         fallback.router,
     )
     for router in routers:

@@ -18,7 +18,6 @@ _SECRET_PATTERNS = [
     re.compile(r"\d{5,20}:[A-Za-z0-9_-]{30,}"),  # Telegram bot token
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),  # Google API key
     re.compile(r"(?i)(api[_-]?key|token|secret)=([^&\s]+)"),
-    re.compile(r"\breg_[A-Za-z0-9]{6,}\b"),  # registration deep-link payload
 ]
 _extra_secrets: list[str] = []
 

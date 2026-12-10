@@ -1,10 +1,6 @@
 from aiogram.fsm.state import State, StatesGroup
 
 
-class Registration(StatesGroup):
-    code = State()
-
-
 class ImportFlow(StatesGroup):
     waiting_file = State()
 
@@ -21,10 +17,6 @@ class AddEmployee(StatesGroup):
 
 class EditEmployee(StatesGroup):
     value = State()
-
-
-class ManualLink(StatesGroup):
-    user = State()
 
 
 class EditDelivery(StatesGroup):

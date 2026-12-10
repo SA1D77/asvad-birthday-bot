@@ -16,15 +16,14 @@ from .repositories import (
     EmployeeRepo,
     ImageRepo,
     ImportBatchRepo,
-    LinkRepo,
     PrefsRepo,
 )
 from .services.backup import BackupService
 from .services.delivery import DeliveryService
+from .services.employee_reset import EmployeeResetService
 from .services.gemini import GeminiClient
 from .services.greetings import GreetingComposer
 from .services.importer import ImportService
-from .services.linking import LinkingService
 from .services.notifier import Notifier
 from .services.scheduler import Scheduler
 from .services.settings import SettingsService
@@ -39,7 +38,6 @@ class AppContext:
     gateway: TelegramGateway
     settings: SettingsService
     employees: EmployeeRepo
-    links: LinkRepo
     admins: AdminRepo
     prefs: PrefsRepo
     deliveries: DeliveryRepo
@@ -48,7 +46,7 @@ class AppContext:
     images: ImageRepo
     backups: BackupService
     importer: ImportService
-    linking: LinkingService
+    reset: EmployeeResetService
     gemini: GeminiClient
     composer: GreetingComposer
     notifier: Notifier
@@ -65,8 +63,6 @@ class AppContext:
             return Role.OWNER
         if self.admins.is_admin(user_id):
             return Role.ADMIN
-        if self.links.by_user(user_id) is not None:
-            return Role.EMPLOYEE
         return Role.NONE
 
     def language(self, user_id: int | None) -> str:
@@ -86,7 +82,6 @@ def build_context(
     tz = config.tz
     settings = SettingsService(db, clock, config)
     employees = EmployeeRepo(db, clock)
-    links = LinkRepo(db, clock)
     admins = AdminRepo(db, clock)
     prefs = PrefsRepo(db)
     deliveries = DeliveryRepo(db, clock)
@@ -95,26 +90,16 @@ def build_context(
     images = ImageRepo(db, clock)
     backups = BackupService(db, config.backup_dir, clock, config.timezone_name)
     importer = ImportService(db, clock, employees, batches, audit, backups, config.max_upload_bytes)
-    linking = LinkingService(
-        db,
-        clock,
-        employees,
-        links,
-        audit,
-        settings,
-        gateway,
-        config.registration_code_ttl_hours,
-        pepper=config.bot_token,
-    )
     gemini = gemini or GeminiClient(
         config.gemini_api_key, config.gemini_model, config.gemini_timeout_seconds, config.gemini_max_retries
     )
     composer = GreetingComposer(gemini, settings, config.company_name)
     notifier = Notifier(gateway, config.owner_ids, admins, prefs)
     delivery = DeliveryService(
-        db, clock, tz, settings, employees, links, deliveries, images, audit, composer, gateway, notifier
+        db, clock, tz, settings, employees, deliveries, images, audit, composer, gateway, notifier
     )
-    scheduler = Scheduler(clock, tz, delivery, backups, settings, employees, linking, notifier, config.heartbeat_path)
+    reset = EmployeeResetService(db, clock, settings, employees, audit, backups, importer, delivery.lock)
+    scheduler = Scheduler(clock, tz, delivery, backups, settings, employees, notifier, config.heartbeat_path)
     return AppContext(
         config=config,
         clock=clock,
@@ -122,7 +107,6 @@ def build_context(
         gateway=gateway,
         settings=settings,
         employees=employees,
-        links=links,
         admins=admins,
         prefs=prefs,
         deliveries=deliveries,
@@ -131,7 +115,7 @@ def build_context(
         images=images,
         backups=backups,
         importer=importer,
-        linking=linking,
+        reset=reset,
         gemini=gemini,
         composer=composer,
         notifier=notifier,

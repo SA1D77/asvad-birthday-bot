@@ -10,6 +10,7 @@ and do not re-congratulate people already congratulated this year.
 from __future__ import annotations
 
 import calendar
+import json
 import logging
 import sqlite3
 from collections.abc import Callable
@@ -229,6 +230,40 @@ def migration_1(conn: sqlite3.Connection) -> None:
         _migrate_legacy(conn)
 
 
+# Linking-era bookkeeping that no longer has any meaning (v2.1.0).
+OBSOLETE_SETTINGS = ("unlinked_alert_days", "last_unlinked_digest_date")
+
+
+def migration_2(conn: sqlite3.Connection) -> None:
+    """v2.1.0: employees are no longer linked to Telegram accounts.
+
+    Drops ``telegram_links`` and ``registration_codes`` (employee <-> Telegram account data and
+    one-time registration codes). Employees, delivery history, settings, administrators, images,
+    import history and the audit log are untouched. ``migrate()`` runs this only after a verified
+    ``pre_migration`` backup (see ``__main__``); restoring that backup together with v2.0.1 is the
+    documented way back (DEPLOY_RU.md).
+    """
+    tables = _tables(conn)
+    removed: dict[str, int] = {}
+    if "telegram_links" in tables:
+        removed["telegram_links"] = int(conn.execute("SELECT COUNT(*) FROM telegram_links").fetchone()[0])
+    if "registration_codes" in tables:
+        removed["registration_codes"] = int(conn.execute("SELECT COUNT(*) FROM registration_codes").fetchone()[0])
+    conn.execute("DROP TABLE IF EXISTS registration_codes")
+    conn.execute("DROP TABLE IF EXISTS telegram_links")
+    conn.execute("DELETE FROM settings WHERE key IN (?, ?)", OBSOLETE_SETTINGS)
+    # Deliveries that were waiting for a Telegram link / group membership are ordinary pending ones now.
+    conn.execute(
+        """UPDATE deliveries SET status_reason=NULL, notified_reason=NULL, next_attempt_at=NULL
+           WHERE status='deferred' AND (status_reason IN ('unlinked', 'not_member')
+                                        OR status_reason LIKE 'membership_%')"""
+    )
+    conn.execute(
+        "INSERT INTO audit_log(at, actor_id, action, target, details) VALUES(?,?,?,?,?)",
+        (_now(), None, "schema_migration", "v2", json.dumps({"removed_rows": removed})),
+    )
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -238,6 +273,7 @@ class Migration:
 
 MIGRATIONS: list[Migration] = [
     Migration(1, "initial schema (+ legacy v1 conversion)", migration_1),
+    Migration(2, "remove employee Telegram linking (v2.1.0)", migration_2),
 ]
 
 

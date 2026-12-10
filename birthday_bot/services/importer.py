@@ -1,12 +1,20 @@
 """Import workflow: parse -> plan (preview) -> confirm -> transactional apply.
 
-Rules:
-* Existing employees are matched by normalized full name (+ birthday when
-  several namesakes exist). Matched rows are updated *in place*, so Telegram
-  links and congratulation history are preserved.
-* Nothing is ever deleted. Employees missing from the file are only reported;
-  deactivating them requires a separate explicit confirmation and is refused
-  when the file looks incomplete.
+Two clearly separated modes (v2.1.0):
+
+* ``merge``   - add new employees, update birthdays, reactivate returning employees.
+  Employees missing from the file are only reported, never changed.
+* ``replace`` - the file becomes the complete list of active employees: in addition to
+  the merge changes, every active employee missing from the file is *deactivated*
+  (never deleted), so their congratulation history keeps preventing duplicates.
+  Refused while the file has row errors or conflicts, because a person whose row could
+  not be read would otherwise be deactivated by mistake.
+
+Rules for both modes:
+* Existing employees are matched by normalized full name (+ birthday when several
+  namesakes exist). Matched rows are updated *in place*, so history is preserved.
+* Nothing is ever deleted.
+* Nothing changes before an explicit confirmation of the previewed plan.
 * A verified backup is taken before any change to a non-empty employee table.
 """
 
@@ -28,7 +36,7 @@ from .excel_parser import ParsedRecord, ParseResult, parse_workbook
 
 LOG = logging.getLogger(__name__)
 PLAN_TTL_SECONDS = 30 * 60
-MAX_MISSING_DEACTIVATE_RATIO = 0.5
+IMPORT_MODES = ("merge", "replace")
 
 
 class ImportError_(RuntimeError):
@@ -52,6 +60,7 @@ class ImportPlan:
     created_monotonic: float
     revision: int
     parse: ParseResult
+    mode: str = "merge"
     new: list[ParsedRecord] = field(default_factory=list)
     date_changes: list[tuple[DateChange, ParsedRecord]] = field(default_factory=list)
     reactivate: list[tuple[Employee, ParsedRecord]] = field(default_factory=list)
@@ -60,12 +69,29 @@ class ImportPlan:
     missing: list[Employee] = field(default_factory=list)
 
     @property
+    def deactivate(self) -> list[Employee]:
+        """Employees this plan deactivates (replace mode only)."""
+        return self.missing if self.mode == "replace" else []
+
+    @property
     def change_count(self) -> int:
-        return len(self.new) + len(self.date_changes) + len(self.reactivate)
+        return len(self.new) + len(self.date_changes) + len(self.reactivate) + len(self.deactivate)
+
+    @property
+    def replace_blocker(self) -> str | None:
+        """Why this replace plan must not be applied (an i18n error code), or None."""
+        if self.mode != "replace":
+            return None
+        if not self.parse.records:
+            return "replace_empty"
+        if self.parse.errors or self.parse.conflicts:
+            return "replace_has_errors"
+        return None
 
     def stats(self) -> dict[str, Any]:
         p = self.parse
         return {
+            "mode": self.mode,
             "rows": p.rows_seen,
             "valid": len(p.records),
             "errors": len(p.errors),
@@ -77,15 +103,9 @@ class ImportPlan:
             "unchanged": self.unchanged,
             "ambiguous": len(self.ambiguous),
             "missing": len(self.missing),
+            "deactivate": len(self.deactivate),
             "sheets_used": len(p.sheets_used),
         }
-
-    @property
-    def can_deactivate_missing(self) -> bool:
-        active_total = self.unchanged + len(self.date_changes) + len(self.missing)
-        if not self.missing or active_total == 0:
-            return False
-        return len(self.missing) / active_total <= MAX_MISSING_DEACTIVATE_RATIO
 
 
 @dataclass(frozen=True)
@@ -113,12 +133,15 @@ class ImportService:
         self.max_bytes = max_bytes
         self._plans: dict[int, ImportPlan] = {}
         self._lock = asyncio.Lock()
+        self.apply_lock = self._lock  # also held by the employee database reset
 
     async def parse(self, data: bytes, today: date) -> ParseResult:
         # CPU-bound and potentially slow: keep the event loop responsive.
         return await asyncio.to_thread(parse_workbook, data, max_bytes=self.max_bytes, today=today)
 
-    def build_plan(self, parse: ParseResult, user_id: int, file_name: str) -> ImportPlan:
+    def build_plan(self, parse: ParseResult, user_id: int, file_name: str, mode: str = "merge") -> ImportPlan:
+        if mode not in IMPORT_MODES:
+            raise ValueError(f"unknown import mode {mode!r}")
         all_employees = self.employees.all(active=None)
         by_key: dict[str, list[Employee]] = {}
         for emp in all_employees:
@@ -130,6 +153,7 @@ class ImportService:
             created_monotonic=time.monotonic(),
             revision=self.employees.revision(),
             parse=parse,
+            mode=mode,
         )
         matched_ids: set[int] = set()
         for rec in parse.records:
@@ -178,6 +202,15 @@ class ImportService:
             self.batches.finish(batch_id, status)
             self.audit.log(user_id, f"import_{status}", f"batch:{batch_id}")
 
+    def invalidate_all(self, status: str = "cancelled") -> int:
+        """Drop every pending preview (used by the employee database reset)."""
+        count = 0
+        for batch_id in list(self._plans):
+            if self._plans.pop(batch_id, None) is not None:
+                self.batches.finish(batch_id, status)
+                count += 1
+        return count
+
     def _expire_old(self) -> None:
         now = time.monotonic()
         for batch_id, plan in list(self._plans.items()):
@@ -185,16 +218,16 @@ class ImportService:
                 self._plans.pop(batch_id, None)
                 self.batches.finish(batch_id, "expired")
 
-    async def apply(self, batch_id: int, user_id: int, *, deactivate_missing: bool = False) -> ImportOutcome:
+    async def apply(self, batch_id: int, user_id: int) -> ImportOutcome:
         async with self._lock:
             plan = self.get_plan(batch_id, user_id)
             if plan.revision != self.employees.revision():
                 self._plans.pop(batch_id, None)
                 self.batches.finish(batch_id, "expired")
                 raise ImportError_("import_stale")
-            if deactivate_missing and not plan.can_deactivate_missing:
-                raise ImportError_("import_missing_too_many")
-            if plan.change_count == 0 and not deactivate_missing:
+            if plan.replace_blocker is not None:
+                raise ImportError_(plan.replace_blocker)
+            if plan.change_count == 0:
                 self._plans.pop(batch_id, None)
                 self.batches.finish(batch_id, "applied", plan.stats())
                 return ImportOutcome(0, 0, 0, 0, None)
@@ -209,7 +242,7 @@ class ImportService:
                 backup_file = info.name
 
             try:
-                outcome = self._apply_locked(plan, user_id, deactivate_missing, backup_file)
+                outcome = self._apply_locked(plan, user_id, backup_file)
             except Exception as exc:
                 LOG.exception("Import apply failed; transaction rolled back")
                 self.batches.finish(batch_id, "failed", backup_file=backup_file)
@@ -218,31 +251,29 @@ class ImportService:
                 self._plans.pop(batch_id, None)
             return outcome
 
-    def _apply_locked(
-        self, plan: ImportPlan, user_id: int, deactivate_missing: bool, backup_file: str | None
-    ) -> ImportOutcome:
+    def _apply_locked(self, plan: ImportPlan, user_id: int, backup_file: str | None) -> ImportOutcome:
         added = updated = reactivated = deactivated = 0
         with self.db.transaction():
             for rec in plan.new:
                 self.employees.add(rec.full_name, rec.greeting_name, rec.month, rec.day, source="import")
                 added += 1
             for change, rec in plan.date_changes:
-                # Keep the id (and therefore Telegram link + history); only the date changes.
+                # Keep the id (and therefore the congratulation history); only the date changes.
                 self.employees.update(change.employee_id, month=rec.month, day=rec.day)
                 updated += 1
             for emp, _rec in plan.reactivate:
                 self.employees.set_active(emp.id, True)
                 reactivated += 1
-            if deactivate_missing:
-                for emp in plan.missing:
-                    self.employees.set_active(emp.id, False)
-                    deactivated += 1
+            for emp in plan.deactivate:  # replace mode: deactivate, never delete (history is kept)
+                self.employees.set_active(emp.id, False)
+                deactivated += 1
             stats = plan.stats() | {"deactivated": deactivated}
             self.batches.finish(plan.batch_id, "applied", stats, backup_file)
             self.audit.log(
                 user_id,
                 "import_apply",
                 f"batch:{plan.batch_id}",
+                mode=plan.mode,
                 added=added,
                 updated=updated,
                 reactivated=reactivated,

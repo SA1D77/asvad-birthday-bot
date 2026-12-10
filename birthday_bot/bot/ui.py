@@ -16,6 +16,7 @@ from aiogram.types import (
     KeyboardButtonRequestUsers,
     Message,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -40,19 +41,19 @@ _NOT_EDITABLE_HINTS = (
     "message_id_invalid",
 )
 
+# Main administration menu (v2.1.0). "Backups" is shown to owners only.
 ADMIN_MENU_KEYS = [
     ("menu_today", "menu_upcoming"),
     ("menu_employees", "menu_import"),
-    ("menu_export", "menu_linking"),
-    ("menu_preview", "menu_history"),
-    ("menu_settings", "menu_status"),
-    ("menu_backups", "menu_help"),
+    ("menu_export", "menu_preview"),
+    ("menu_history", "menu_settings"),
+    ("menu_status", "menu_backups"),
+    ("menu_help",),
 ]
-EMPLOYEE_MENU_KEYS = [("emp_register", "emp_status"), ("menu_language",)]
 
 
 def all_menu_labels() -> set[str]:
-    keys = [k for pair in ADMIN_MENU_KEYS for k in pair] + [k for pair in EMPLOYEE_MENU_KEYS for k in pair]
+    keys = [k for pair in ADMIN_MENU_KEYS for k in pair]
     return {label for k in [*keys, "btn_cancel"] for label in labels(k)}
 
 
@@ -65,19 +66,16 @@ def admin_menu(lang: str, role: Role) -> ReplyKeyboardMarkup:
     rows = []
     for pair in ADMIN_MENU_KEYS:
         row = [KeyboardButton(text=t(lang, k)) for k in pair if k != "menu_backups" or role == Role.OWNER]
-        rows.append(row)
+        if row:
+            rows.append(row)
     return ReplyKeyboardMarkup(
         keyboard=rows, resize_keyboard=True, is_persistent=True, input_field_placeholder=t(lang, "menu_placeholder")
     )
 
 
-def employee_menu(lang: str) -> ReplyKeyboardMarkup:
-    rows = [[KeyboardButton(text=t(lang, k)) for k in pair] for pair in EMPLOYEE_MENU_KEYS]
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
-
-
-def menu_for(lang: str, role: Role) -> ReplyKeyboardMarkup:
-    return admin_menu(lang, role) if role.is_admin else employee_menu(lang)
+def menu_for(lang: str, role: Role) -> ReplyKeyboardMarkup | ReplyKeyboardRemove:
+    """Administrators get the main menu; anyone else gets no keyboard at all."""
+    return admin_menu(lang, role) if role.is_admin else ReplyKeyboardRemove()
 
 
 def cancel_keyboard(lang: str) -> ReplyKeyboardMarkup:
@@ -195,12 +193,6 @@ async def answer_cb(event: Message | CallbackQuery, text: str | None = None, ale
             await event.answer(text, show_alert=alert)
 
 
-def link_icon(e: Employee) -> str:
-    if not e.linked:
-        return "⚠️"
-    return {"member": "✅", "not_member": "🚪"}.get(e.membership_status or "", "❔")
-
-
 def status_label(lang: str, status: str) -> str:
     return t(lang, f"st_{status}")
 
@@ -212,11 +204,6 @@ def employee_card(ctx: AppContext, e: Employee, lang: str) -> str:
         t(lang, "card_birthday", date=e.birthday_label),
         t(lang, "card_active") if e.is_active else t(lang, "card_inactive"),
     ]
-    if e.linked:
-        member = t(lang, f"membership_{e.membership_status or 'unknown'}")
-        lines.append(t(lang, "card_linked", user_id=e.telegram_user_id, member=member))
-    else:
-        lines.append(t(lang, "card_unlinked"))
     year = ctx.delivery.now_local().year
     d = ctx.deliveries.for_employee_year(e.id, year)
     if d is not None:

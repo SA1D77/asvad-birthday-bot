@@ -25,13 +25,12 @@ def export_employees(employees: list[Employee], lang: str) -> bytes:
     ws = wb.active
     assert ws is not None
     ws.title = t(lang, "export_sheet")[:31]
-    headers = [t(lang, f"export_col_{c}") for c in ("name", "greeting", "day", "month", "active", "linked", "member")]
+    headers = [t(lang, f"export_col_{c}") for c in ("name", "greeting", "day", "month", "active")]
     ws.append(headers)
     for cell in ws[1]:
         cell.font = Font(bold=True)
     yes, no = t(lang, "yes"), t(lang, "no")
     for e in employees:
-        member = {"member": yes, "not_member": no}.get(e.membership_status or "", "—") if e.linked else "—"
         ws.append(
             [
                 safe_cell(e.full_name),
@@ -39,11 +38,9 @@ def export_employees(employees: list[Employee], lang: str) -> bytes:
                 e.birth_day,
                 e.birth_month,
                 yes if e.is_active else no,
-                yes if e.linked else no,
-                member,
             ]
         )
-    for col, width in zip("ABCDEFG", (40, 20, 8, 8, 10, 12, 12), strict=True):
+    for col, width in zip("ABCDE", (40, 20, 8, 8, 10), strict=True):
         ws.column_dimensions[col].width = width
     ws.freeze_panes = "A2"
     buffer = io.BytesIO()

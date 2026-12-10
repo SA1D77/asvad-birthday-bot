@@ -25,5 +25,5 @@ async def unknown_callback(query: CallbackQuery, role: Role, lang: str) -> None:
 
 @router.message(F.chat.type == "private")
 async def unknown_message(message: Message, role: Role, lang: str) -> None:
-    key = "unknown_admin" if role.is_admin else "unknown_employee"
+    key = "unknown_admin" if role.is_admin else "unknown_guest"
     await message.answer(t(lang, key), reply_markup=menu_for(lang, role))

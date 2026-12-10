@@ -124,7 +124,7 @@ async def run() -> None:
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, lambda: asyncio.ensure_future(shutdown()))
 
-    allowed = sorted(set(dp.resolve_used_update_types()) | {"chat_member", "my_chat_member"})
+    allowed = sorted(set(dp.resolve_used_update_types()) | {"my_chat_member"})
     try:
         await dp.start_polling(bot, allowed_updates=allowed, handle_signals=False, close_bot_session=False)
     finally:

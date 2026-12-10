@@ -65,5 +65,13 @@ class Pv(CallbackData, prefix="p"):
     id: int = 0
 
 
+class Dbm(CallbackData, prefix="m"):
+    """Database management (owner only). ``tok`` is a single-use confirmation token."""
+
+    act: str
+    tok: str = ""
+    ts: int = 0
+
+
 class Lang(CallbackData, prefix="l"):
     code: str

@@ -1,10 +1,8 @@
-"""Employee management and Telegram account linking."""
+"""Employee management (names and birthdays only; employees have no Telegram accounts here)."""
 
 from __future__ import annotations
 
-import asyncio
 import html
-import time
 
 from aiogram import F, Router
 from aiogram.filters import StateFilter
@@ -14,15 +12,14 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ...context import AppContext
 from ...i18n import t
-from ...models import Membership, Role
+from ...models import Role
 from ...names import derive_greeting_name, normalize_display_name, validate_name
 from ...repositories import DuplicateEmployeeError
 from ...services.excel_parser import parse_date_text, validate_date_parts
 from ...services.export import export_employees
-from ...services.linking import LinkError, format_code
 from ..callbacks import Cfm, Emp, Nav, is_fresh, now_minutes
 from ..middlewares import IsAdmin
-from ..states import AddEmployee, EditEmployee, ManualLink, Search
+from ..states import AddEmployee, EditEmployee, Search
 from ..ui import (
     PAGE_SIZE,
     answer_cb,
@@ -30,10 +27,8 @@ from ..ui import (
     cancel_keyboard,
     employee_card,
     labels,
-    link_icon,
     menu_for,
     pager,
-    pick_user_keyboard,
     show,
     yes_no,
 )
@@ -42,8 +37,7 @@ router = Router(name="employees")
 router.message.filter(F.chat.type == "private", IsAdmin)
 router.callback_query.filter(IsAdmin)
 
-LIST_KINDS = ("all", "unlinked", "not_member", "inactive")
-_check_all_last: dict[int, float] = {}
+LIST_KINDS = ("all", "inactive")
 
 
 def _valid_greeting(value: str) -> bool:
@@ -60,11 +54,6 @@ async def employees_menu(event: Message | CallbackQuery, ctx: AppContext, lang: 
     b.button(text=t(lang, "btn_search"), callback_data=Nav(to="emp_search"))
     b.button(text=t(lang, "btn_add_employee"), callback_data=Nav(to="emp_add"))
     b.button(text=t(lang, "btn_list_all", n=c["active"]), callback_data=Nav(to="emps", arg="all"))
-    b.button(text=t(lang, "btn_list_unlinked", n=c["unlinked"]), callback_data=Nav(to="emps", arg="unlinked"))
-    b.button(
-        text=t(lang, "btn_list_not_member", n=c["linked"] - c["members"]),
-        callback_data=Nav(to="emps", arg="not_member"),
-    )
     b.button(text=t(lang, "btn_list_inactive", n=c["inactive"]), callback_data=Nav(to="emps", arg="inactive"))
     b.adjust(2)
     await answer_cb(event)
@@ -78,14 +67,13 @@ async def employee_list(query: CallbackQuery, callback_data: Nav, ctx: AppContex
     b = InlineKeyboardBuilder()
     for e in items:
         b.button(
-            text=f"{link_icon(e)} {e.full_name[:40]} · {e.birthday_label}",
+            text=f"{e.full_name[:40]} · {e.birthday_label}",
             callback_data=Emp(act="view", id=e.id, page=callback_data.page),
         )
     b.adjust(1)
     pager(b, lang, "emps", kind, callback_data.page, total)
     b.row(back_button(lang, "employees"))
     text = t(lang, f"list_title_{kind}", n=total) + ("\n" + t(lang, "list_empty") if not items else "")
-    text += "\n\n" + t(lang, "legend_links")
     await query.answer()
     await show(query, text, b.as_markup())
 
@@ -111,7 +99,7 @@ async def search_run(message: Message, ctx: AppContext, lang: str, role: Role, s
     for e in results:
         state_icon = "" if e.is_active else "🗄 "
         b.button(
-            text=f"{state_icon}{link_icon(e)} {e.full_name[:40]} · {e.birthday_label}",
+            text=f"{state_icon}{e.full_name[:40]} · {e.birthday_label}",
             callback_data=Emp(act="view", id=e.id),
         )
     b.adjust(1)
@@ -131,12 +119,6 @@ def card_markup(ctx: AppContext, emp_id: int, lang: str) -> InlineKeyboardMarkup
     b.button(text=t(lang, "btn_edit_birthday"), callback_data=Emp(act="e_bday", id=e.id))
     b.button(text=t(lang, "btn_preview"), callback_data=Emp(act="preview", id=e.id))
     if e.is_active:
-        if e.linked:
-            b.button(text=t(lang, "btn_check_member"), callback_data=Emp(act="check", id=e.id))
-            b.button(text=t(lang, "btn_unlink"), callback_data=Emp(act="ask_unlink", id=e.id))
-        else:
-            b.button(text=t(lang, "btn_reg_code"), callback_data=Emp(act="code", id=e.id))
-            b.button(text=t(lang, "btn_link_manual"), callback_data=Emp(act="link", id=e.id))
         b.button(text=t(lang, "btn_congrats"), callback_data=Emp(act="dlv", id=e.id))
         b.button(text=t(lang, "btn_deactivate"), callback_data=Emp(act="ask_deact", id=e.id))
     else:
@@ -320,152 +302,6 @@ async def reactivate(query: CallbackQuery, callback_data: Emp, ctx: AppContext, 
         ctx.audit.log(query.from_user.id, "employee_reactivate", f"employee:{callback_data.id}")
     await query.answer(t(lang, "done"))
     await render_card(query, ctx, callback_data.id, lang)
-
-
-# ---- linking -------------------------------------------------------------------------------
-@router.message(F.text.in_(labels("menu_linking")))
-@router.callback_query(Nav.filter(F.to == "linking"))
-async def linking_menu(event: Message | CallbackQuery, ctx: AppContext, lang: str, state: FSMContext) -> None:
-    await state.clear()
-    c = ctx.employees.counts()
-    group = ctx.settings.get("group_title") or (str(ctx.settings.group_chat_id or "") or t(lang, "not_set"))
-    b = InlineKeyboardBuilder()
-    b.button(text=t(lang, "btn_list_unlinked", n=c["unlinked"]), callback_data=Nav(to="emps", arg="unlinked"))
-    b.button(
-        text=t(lang, "btn_list_not_member", n=c["linked"] - c["members"]),
-        callback_data=Nav(to="emps", arg="not_member"),
-    )
-    b.button(text=t(lang, "btn_check_all"), callback_data=Nav(to="check_all"))
-    b.adjust(1)
-    await answer_cb(event)
-    await show(event, t(lang, "linking_title", group=html.escape(group), **c), b.as_markup())
-
-
-@router.callback_query(Emp.filter(F.act == "code"))
-async def registration_code(query: CallbackQuery, callback_data: Emp, ctx: AppContext, lang: str) -> None:
-    try:
-        code, expires = ctx.linking.create_code(callback_data.id, query.from_user.id)
-    except LinkError as exc:
-        await query.answer(t(lang, f"link_err_{exc.code}", _default=t(lang, "err_generic")), show_alert=True)
-        return
-    e = ctx.employees.get(callback_data.id)
-    await query.answer()
-    link = f"https://t.me/{ctx.bot_username}?start=reg_{code}" if ctx.bot_username else ""
-    local_exp = _local(ctx, expires)
-    if isinstance(query.message, Message):
-        await query.message.answer(
-            t(
-                lang,
-                "reg_code_created",
-                name=html.escape(e.full_name if e else ""),
-                code=format_code(code),
-                link=html.escape(link),
-                expires=local_exp,
-            )
-        )
-
-
-def _local(ctx: AppContext, iso_value: str) -> str:
-    from ...clock import parse_iso
-
-    dt = parse_iso(iso_value)
-    return dt.astimezone(ctx.config.tz).strftime("%d.%m.%Y %H:%M") if dt else iso_value
-
-
-@router.callback_query(Emp.filter(F.act == "link"))
-async def manual_link_start(query: CallbackQuery, callback_data: Emp, lang: str, state: FSMContext) -> None:
-    await state.set_state(ManualLink.user)
-    await state.update_data(emp_id=callback_data.id)
-    await query.answer()
-    if isinstance(query.message, Message):
-        await query.message.answer(t(lang, "link_manual_prompt"), reply_markup=pick_user_keyboard(lang, 1))
-
-
-@router.message(StateFilter(ManualLink.user), F.users_shared | F.text.regexp(r"^\s*\d{4,15}\s*$"))
-async def manual_link_receive(message: Message, ctx: AppContext, lang: str, role: Role, state: FSMContext) -> None:
-    if message.users_shared and message.users_shared.users:
-        user_id = message.users_shared.users[0].user_id
-    else:
-        user_id = int((message.text or "0").strip())
-    data = await state.get_data()
-    await state.clear()
-    assert message.from_user is not None
-    emp_id = int(data["emp_id"])
-    try:
-        check = await ctx.linking.admin_link(emp_id, user_id, message.from_user.id)
-    except LinkError as exc:
-        await message.answer(
-            t(lang, f"link_err_{exc.code}", _default=t(lang, "err_generic")), reply_markup=menu_for(lang, role)
-        )
-        return
-    ctx.delivery.reschedule_now(emp_id)
-    note = t(lang, "link_done")
-    if check is not None:
-        note += "\n" + t(lang, f"membership_{check.status.value}")
-    await message.answer(note, reply_markup=menu_for(lang, role))
-    await render_card(message, ctx, emp_id, lang)
-
-
-@router.message(StateFilter(ManualLink.user))
-async def manual_link_invalid(message: Message, lang: str) -> None:
-    await message.answer(t(lang, "link_manual_invalid"))
-
-
-@router.callback_query(Emp.filter(F.act == "ask_unlink"))
-async def ask_unlink(query: CallbackQuery, callback_data: Emp, ctx: AppContext, lang: str) -> None:
-    e = ctx.employees.get(callback_data.id)
-    if e is None:
-        await query.answer(t(lang, "err_not_found"), show_alert=True)
-        return
-    await query.answer()
-    await show(
-        query,
-        t(lang, "confirm_unlink", name=html.escape(e.full_name)),
-        yes_no(lang, Cfm(act="unlink", id=e.id, ts=now_minutes()).pack(), Emp(act="view", id=e.id).pack()),
-    )
-
-
-@router.callback_query(Cfm.filter(F.act == "unlink"))
-async def unlink(query: CallbackQuery, callback_data: Cfm, ctx: AppContext, lang: str) -> None:
-    if not is_fresh(callback_data.ts):
-        await query.answer(t(lang, "err_expired"), show_alert=True)
-        return
-    ok = ctx.linking.unlink(callback_data.id, query.from_user.id)
-    await query.answer(t(lang, "done" if ok else "err_state_changed"))
-    await render_card(query, ctx, callback_data.id, lang)
-
-
-@router.callback_query(Emp.filter(F.act == "check"))
-async def check_membership(query: CallbackQuery, callback_data: Emp, ctx: AppContext, lang: str) -> None:
-    if ctx.settings.group_chat_id is None:
-        await query.answer(t(lang, "group_not_set"), show_alert=True)
-        return
-    check = await ctx.linking.refresh_membership(callback_data.id)
-    await query.answer()
-    note = t(lang, f"membership_{check.status.value}") if check else t(lang, "err_generic")
-    if check is not None and check.status == Membership.UNKNOWN:
-        note += " " + t(lang, f"reason_membership_{check.reason}", _default="")
-    await render_card(query, ctx, callback_data.id, lang, note)
-
-
-@router.callback_query(Nav.filter(F.to == "check_all"))
-async def check_all(query: CallbackQuery, ctx: AppContext, lang: str) -> None:
-    if ctx.settings.group_chat_id is None:
-        await query.answer(t(lang, "group_not_set"), show_alert=True)
-        return
-    last = _check_all_last.get(query.from_user.id, 0)
-    if time.monotonic() - last < 300:
-        await query.answer(t(lang, "rate_limited"), show_alert=True)
-        return
-    _check_all_last[query.from_user.id] = time.monotonic()
-    await query.answer(t(lang, "checking"))
-    counts = {"member": 0, "not_member": 0, "unknown": 0}
-    for row in ctx.links.linked_active():
-        check = await ctx.linking.refresh_membership(int(row["employee_id"]))
-        counts[check.status.value if check else "unknown"] += 1
-        await asyncio.sleep(0.2)  # stay far below Bot API limits
-    if isinstance(query.message, Message):
-        await query.message.answer(t(lang, "check_all_done", **counts))
 
 
 # ---- export --------------------------------------------------------------------------

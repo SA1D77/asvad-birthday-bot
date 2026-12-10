@@ -52,7 +52,6 @@ class SettingsService:
             "signature_ru": SettingSpec("", _text(300)),
             "signature_uz": SettingSpec("", _text(300)),
             "images_enabled": SettingSpec("0", _bool),
-            "unlinked_alert_days": SettingSpec("7", _int_range(0, 30)),
             "backup_time": SettingSpec("03:00", _time, owner_only=True),
             "backup_retention_days": SettingSpec("30", _int_range(3, 365), owner_only=True),
             "group_chat_id": SettingSpec("", lambda v: v == "" or v.lstrip("-").isdigit(), owner_only=True),
@@ -63,7 +62,6 @@ class SettingsService:
             "last_backup_at": SettingSpec("", _text(64)),
             "last_backup_file": SettingSpec("", _text(255)),
             "last_auto_backup_date": SettingSpec("", _text(16)),
-            "last_unlinked_digest_date": SettingSpec("", _text(16)),
             "last_processed_date": SettingSpec("", _text(16)),
             "fallback_recent": SettingSpec("[]", _text(2000)),
         }

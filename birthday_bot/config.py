@@ -40,7 +40,6 @@ class Config:
     lock_path: Path = Path("/data/bot.lock")
     tmp_dir: Path = Path("/data/tmp")
     max_upload_mb: int = 5
-    registration_code_ttl_hours: int = 72
     log_level: str = "INFO"
     log_format: str = "json"
 
@@ -142,7 +141,6 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         lock_path=data_dir / "bot.lock",
         tmp_dir=data_dir / "tmp",
         max_upload_mb=_int(env, "MAX_UPLOAD_MB", 5, 1, 20),
-        registration_code_ttl_hours=_int(env, "REGISTRATION_CODE_TTL_HOURS", 72, 1, 720),
         log_level=log_level,
         log_format=log_format,
     )

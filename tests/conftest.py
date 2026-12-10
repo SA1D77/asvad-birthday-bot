@@ -16,9 +16,8 @@ from birthday_bot.config import Config, load_config
 from birthday_bot.context import AppContext, build_context
 from birthday_bot.db import Database
 from birthday_bot.migrations import migrate
-from birthday_bot.models import Membership
 from birthday_bot.services.gemini import GeminiClient
-from birthday_bot.services.telegram_gateway import GroupCheck, MembershipCheck
+from birthday_bot.services.telegram_gateway import GroupCheck
 
 TZ = ZoneInfo("Asia/Tashkent")
 GROUP_ID = -1001234567890
@@ -31,16 +30,17 @@ def local(*args: int) -> datetime:
 
 
 class FakeGateway:
-    """In-memory Telegram: records messages, configurable membership and failures."""
+    """In-memory Telegram: records messages and configurable failures.
+
+    It deliberately has no member-lookup method: since v2.1.0 nothing may ask Telegram about
+    employees, and any such call would fail loudly here.
+    """
 
     def __init__(self) -> None:
         self.group_messages: list[tuple[int, str]] = []
         self.direct_messages: list[tuple[int, str]] = []
         self.photos: list[tuple[int, str, str | None]] = []
-        self.membership_map: dict[int, MembershipCheck] = {}
-        self.default_membership = MembershipCheck(Membership.MEMBER)
         self.send_errors: list[Exception] = []  # raised (FIFO) for group sends
-        self.membership_calls = 0
         self.group_check = GroupCheck(True, True, "", "Corporate")
         self.dm_errors: dict[int, Exception] = {}  # user_id -> error for direct messages
         self._next_id = 100
@@ -66,10 +66,6 @@ class FakeGateway:
 
     async def check_group(self, chat_id: int) -> GroupCheck:
         return self.group_check
-
-    async def membership(self, chat_id: int, user_id: int) -> MembershipCheck:
-        self.membership_calls += 1
-        return self.membership_map.get(user_id, self.default_membership)
 
 
 class FakeGenerate:
@@ -144,13 +140,10 @@ def ctx(
     return context
 
 
-def add_employee(ctx: AppContext, name: str, day: int, month: int, *, link_user: int | None = None) -> int:
+def add_employee(ctx: AppContext, name: str, day: int, month: int) -> int:
     from birthday_bot.names import derive_greeting_name
 
-    emp_id = ctx.employees.add(name, derive_greeting_name(name), month, day)
-    if link_user is not None:
-        ctx.links.link(emp_id, link_user, "admin", OWNER_ID)
-    return emp_id
+    return ctx.employees.add(name, derive_greeting_name(name), month, day)
 
 
 def make_workbook(sheets: dict[str, list[list[Any]]], merges: dict[str, list[str]] | None = None) -> bytes:

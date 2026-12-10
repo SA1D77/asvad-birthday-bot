@@ -6,8 +6,8 @@ concurrent workers can never both claim the same row for sending.
 
     pending ──► awaiting_approval ──(admin)──► approved
        │                                         │
-       ├──► deferred (unlinked / not in group / API unavailable) ◄──┤
-       │        │ (re-checked with backoff until the window closes) │
+       ├──► deferred (group not configured / unreachable / API unavailable) ◄──┤
+       │        │ (re-checked with backoff until the window closes)         │
        ▼        ▼                                                  ▼
     sending ──► sent                     (window closed) ──► skipped
        │
@@ -17,6 +17,10 @@ concurrent workers can never both claim the same row for sending.
 Telegram offers no idempotency keys, so delivery is *at most once* by
 construction: an ambiguous outcome is surfaced to administrators instead of
 being retried, and a crash while ``sending`` turns into ``uncertain``.
+
+Since v2.1.0 every active employee from the HR spreadsheet is eligible: the bot does not know
+employees' Telegram accounts, never checks group membership and never mentions anyone - the
+name is plain, HTML-escaped text.
 """
 
 from __future__ import annotations
@@ -34,8 +38,8 @@ from zoneinfo import ZoneInfo
 
 from ..clock import Clock, iso, parse_iso
 from ..db import Database
-from ..models import OPEN_STATUSES, Delivery, DeliveryStatus, Employee, Membership
-from ..repositories import AuditRepo, DeliveryRepo, EmployeeRepo, ImageRepo, LinkRepo
+from ..models import OPEN_STATUSES, Delivery, DeliveryStatus, Employee
+from ..repositories import AuditRepo, DeliveryRepo, EmployeeRepo, ImageRepo
 from .greetings import GreetingComposer
 from .notifier import Notifier
 from .settings import SettingsService
@@ -51,7 +55,7 @@ S = DeliveryStatus
 OPEN = tuple(s.value for s in OPEN_STATUSES)
 SENDABLE_FROM = (S.PENDING.value, S.APPROVED.value, S.DEFERRED.value, S.AWAITING_APPROVAL.value)
 # Problems with the corporate group itself, not with one employee: one alert per day, not per person.
-GROUP_REASONS = frozenset({"group_not_configured", "membership_group_config", "group_unreachable"})
+GROUP_REASONS = frozenset({"group_not_configured", "group_unreachable"})
 # Telegram refused a group post because of the group setup. The message was certainly NOT
 # published, so it is safe to retry within the day's window once an admin fixes the group.
 GROUP_SEND_FAILURES = frozenset({"chat_not_found", "forbidden", "no_rights"})
@@ -61,7 +65,7 @@ PAUSE_BETWEEN_MESSAGES = 1.5  # seconds; keeps well below Telegram group limits
 
 
 def backoff_minutes(reason: str, attempts: int) -> int:
-    if reason in ("unlinked", "not_member") or reason in GROUP_REASONS:
+    if reason in GROUP_REASONS:
         return 30
     return int(min(30, 2 * (2 ** min(attempts, 4))))
 
@@ -100,7 +104,6 @@ class DeliveryService:
         tz: ZoneInfo,
         settings: SettingsService,
         employees: EmployeeRepo,
-        links: LinkRepo,
         deliveries: DeliveryRepo,
         images: ImageRepo,
         audit: AuditRepo,
@@ -112,7 +115,7 @@ class DeliveryService:
         sleep: Callable[[float], Any] = asyncio.sleep,
     ) -> None:
         self.db, self.clock, self.tz = db, clock, tz
-        self.settings, self.employees, self.links, self.deliveries = settings, employees, links, deliveries
+        self.settings, self.employees, self.deliveries = settings, employees, deliveries
         self.images, self.audit, self.composer = images, audit, composer
         self.gateway, self.notifier = gateway, notifier
         self.lock = asyncio.Lock()
@@ -331,17 +334,6 @@ class DeliveryService:
         chat_id = self.settings.group_chat_id
         if chat_id is None:
             return await self._defer(d, "group_not_configured", "notify_group_missing")
-        link = self.links.by_employee(emp.id)
-        if link is None:
-            return await self._defer(d, "unlinked", "notify_unlinked_today", name=name)
-        check = await self.gateway.membership(chat_id, int(link["telegram_user_id"]))
-        if check.status == Membership.NOT_MEMBER:
-            self.links.set_membership(emp.id, Membership.NOT_MEMBER)
-            return await self._defer(d, "not_member", "notify_not_member_today", name=name)
-        if check.status == Membership.UNKNOWN:
-            key = "notify_group_config" if check.reason == "group_config" else "notify_membership_unknown"
-            return await self._defer(d, f"membership_{check.reason or 'unknown'}", key, name=name)
-        self.links.set_membership(emp.id, Membership.MEMBER)
 
         # ---- claim (compare-and-set) and send ----
         if not self.deliveries.transition(
@@ -501,10 +493,3 @@ class DeliveryService:
         if ok:
             self.audit.log(admin_id, "delivery_retry", f"delivery:{delivery_id}")
         return ok
-
-    def reschedule_now(self, employee_id: int) -> None:
-        """After linking an employee, re-check today's deferred delivery at the next tick."""
-        today = self.now_local().date()
-        d = self.deliveries.for_employee_year(employee_id, today.year)
-        if d is not None and d.status == S.DEFERRED and d.occasion_date == today.isoformat():
-            self.deliveries.update_fields(d.id, next_attempt_at=None)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from aiogram.types import ReplyKeyboardRemove
 
 from birthday_bot.bot.app import build_dispatcher
 from birthday_bot.bot.callbacks import Cfm, Emp, Nav, Set, now_minutes
@@ -26,12 +27,11 @@ async def test_owner_start_shows_admin_menu(tg, ctx):
     assert t("ru", "menu_backups") in labels  # owner-only section
 
 
-async def test_stranger_gets_employee_menu_only(tg, ctx):
+async def test_stranger_gets_no_menu_and_only_their_own_id(tg, ctx):
     await tg.message(STRANGER, "/start")
-    markup = tg.session.calls[-1].reply_markup
-    labels = [b.text for row in markup.keyboard for b in row]
-    assert t("ru", "menu_employees") not in labels
-    assert t("ru", "menu_import") not in labels
+    call = tg.session.calls[-1]
+    assert isinstance(call.reply_markup, ReplyKeyboardRemove)  # no buttons at all for non-admins
+    assert f"<code>{STRANGER}</code>" in call.text
 
 
 @pytest.mark.parametrize("label_key", ["menu_employees", "menu_import", "menu_settings", "menu_backups", "menu_today"])
@@ -40,7 +40,7 @@ async def test_stranger_cannot_open_admin_sections(tg, ctx, label_key):
     await tg.message(STRANGER, t("ru", label_key))
     joined = "\n".join(tg.session.texts())
     assert "Секретный" not in joined
-    assert tg.session.texts()[-1] == t("ru", "unknown_employee")
+    assert tg.session.texts()[-1] == t("ru", "unknown_guest")
 
 
 async def test_forged_admin_callback_is_denied_and_changes_nothing(tg, ctx):
@@ -70,17 +70,6 @@ async def test_fresh_confirmation_works_for_admin(tg, ctx):
     await tg.callback(OWNER_ID, Cfm(act="deact", id=emp, ts=now_minutes()).pack())
     assert not ctx.employees.get(emp).is_active
     assert ctx.audit.recent(5)[0]["action"] == "employee_deactivate"
-
-
-async def test_registration_deep_link_links_account(tg, ctx):
-    emp = add_employee(ctx, "Новый Сотрудник", 1, 2)
-    code, _ = ctx.linking.create_code(emp, OWNER_ID)
-    await tg.message(555, f"/start reg_{code.replace('-', '')}")
-    link = ctx.links.by_user(555)
-    assert link is not None and link["employee_id"] == emp
-    # code is single-use
-    await tg.message(556, f"/start reg_{code.replace('-', '')}")
-    assert ctx.links.by_user(556) is None
 
 
 async def test_setgroup_ignored_for_non_owner_and_works_for_owner(tg, ctx):

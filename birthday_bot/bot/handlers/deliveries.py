@@ -27,7 +27,6 @@ from ..ui import (
     delivery_buttons,
     delivery_card,
     labels,
-    link_icon,
     menu_for,
     pager,
     show,
@@ -61,10 +60,9 @@ async def today(event: Message | CallbackQuery, ctx: AppContext, lang: str, stat
     for emp in people:
         d = ctx.deliveries.for_employee_year(emp.id, now.year)
         st = status_label(lang, d.status.value) if d else t(lang, "st_not_created")
-        lines.append(f"{link_icon(emp)} {html.escape(emp.full_name)} — {st}")
-        b.button(text=f"{link_icon(emp)} {emp.full_name[:40]}", callback_data=Emp(act="dlv", id=emp.id))
+        lines.append(f"• {html.escape(emp.full_name)} — {st}")
+        b.button(text=f"🎂 {emp.full_name[:40]}", callback_data=Emp(act="dlv", id=emp.id))
     b.adjust(1)
-    lines.append("\n" + t(lang, "legend_links"))
     await answer_cb(event)
     await show(event, "\n".join(lines), b.as_markup())
 
@@ -93,11 +91,10 @@ async def upcoming(
     if not items:
         lines.append(t(lang, "upcoming_none"))
     for day, emp in chunk:
-        lines.append(f"{day:%d.%m} {link_icon(emp)} {html.escape(emp.full_name)}")
+        lines.append(f"{day:%d.%m} — {html.escape(emp.full_name)}")
         b.button(text=f"{day:%d.%m} {emp.full_name[:36]}", callback_data=Emp(act="view", id=emp.id))
     b.adjust(1)
     pager(b, lang, "upcoming", "", page, len(items))
-    lines.append("\n" + t(lang, "legend_links"))
     await answer_cb(event)
     await show(event, "\n".join(lines), b.as_markup())
 

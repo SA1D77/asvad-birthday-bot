@@ -1,4 +1,4 @@
-"""Background loop: birthday deliveries, daily backup, unlinked-employee digest, heartbeat."""
+"""Background loop: birthday deliveries, daily backup, heartbeat."""
 
 from __future__ import annotations
 
@@ -8,17 +8,15 @@ import html
 import logging
 import os
 import time
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from datetime import time as dtime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..clock import Clock, iso
-from ..models import Membership
 from ..repositories import EmployeeRepo
 from .backup import BackupService
-from .delivery import DeliveryService, birthdays_today_policy
-from .linking import LinkingService
+from .delivery import DeliveryService
 from .notifier import Notifier
 from .settings import SettingsService
 
@@ -37,14 +35,13 @@ class Scheduler:
         backups: BackupService,
         settings: SettingsService,
         employees: EmployeeRepo,
-        linking: LinkingService,
         notifier: Notifier,
         heartbeat_path: Path | None,
         interval: float = TICK_SECONDS,
     ) -> None:
         self.clock, self.tz = clock, tz
         self.delivery, self.backups, self.settings = delivery, backups, settings
-        self.employees, self.linking, self.notifier = employees, linking, notifier
+        self.employees, self.notifier = employees, notifier
         self.heartbeat_path = heartbeat_path
         self.interval = interval
         self.consecutive_errors = 0
@@ -89,7 +86,6 @@ class Scheduler:
         try:
             await self.delivery.tick()
             await self.daily_backup()
-            await self.unlinked_digest()
         except Exception as exc:
             self._iteration_started = None
             self.consecutive_errors += 1
@@ -140,29 +136,3 @@ class Scheduler:
         self.settings.set("last_backup_at", iso(self.clock.now()))
         self.settings.set("last_backup_file", info.name)
         LOG.info("Daily backup done, %s old backups removed", removed)
-
-    async def unlinked_digest(self) -> None:
-        """Once a day: warn about upcoming birthdays that cannot be delivered as things stand."""
-        days = self.settings.get_int("unlinked_alert_days")
-        now = self._local_now()
-        if days <= 0 or self.settings.get("last_unlinked_digest_date") == now.date().isoformat():
-            return
-        start, _ = self.delivery.window(now.date())
-        if now < start - timedelta(hours=1):
-            return
-        self.settings.set("last_unlinked_digest_date", now.date().isoformat())
-        policy = self.settings.get("feb29_policy")
-        lines: list[str] = []
-        for offset in range(1, days + 1):
-            day: date = now.date() + timedelta(days=offset)
-            for emp in birthdays_today_policy(self.employees, day, policy):
-                if not emp.linked:
-                    lines.append(f"{day:%d.%m} — {html.escape(emp.full_name)} — ❌ Telegram")
-                    continue
-                check = await self.linking.refresh_membership(emp.id)
-                if check is not None and check.status == Membership.NOT_MEMBER:
-                    lines.append(f"{day:%d.%m} — {html.escape(emp.full_name)} — 🚪")
-        if lines:
-            await self.notifier.notify(
-                "unlinked_digest", "notify_unlinked_digest", min_interval=0, days=days, names="\n".join(lines[:40])
-            )

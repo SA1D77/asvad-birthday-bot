@@ -25,15 +25,12 @@ from birthday_bot.db import Database
 from birthday_bot.i18n import RU, UZ, t
 from birthday_bot.logging_setup import JsonFormatter, RedactingFilter, register_secret
 from birthday_bot.migrations import migrate
-from birthday_bot.models import Membership
 from birthday_bot.services.export import export_employees, safe_cell
 from birthday_bot.services.telegram_gateway import (
-    AiogramGateway,
     AmbiguousDeliveryError,
     ChatMigratedError,
     NotDeliveredError,
     _classify_send_error,
-    membership_from_status,
 )
 from tests.conftest import FAKE_TOKEN, add_employee
 
@@ -81,48 +78,6 @@ def test_connect_failure_is_safe_to_retry_but_read_timeout_is_ambiguous():
 def test_migration_error_carries_new_id():
     result = _classify_send_error(TelegramMigrateToChat(method=SEND, message="m", migrate_to_chat_id=-100777))
     assert isinstance(result, ChatMigratedError) and result.new_chat_id == -100777
-
-
-@pytest.mark.parametrize(
-    "status,is_member,expected",
-    [
-        ("creator", None, Membership.MEMBER),
-        ("administrator", None, Membership.MEMBER),
-        ("member", None, Membership.MEMBER),
-        ("restricted", True, Membership.MEMBER),
-        ("restricted", False, Membership.NOT_MEMBER),
-        ("left", None, Membership.NOT_MEMBER),
-        ("kicked", None, Membership.NOT_MEMBER),
-        ("weird", None, Membership.UNKNOWN),
-    ],
-)
-def test_membership_mapping(status, is_member, expected):
-    assert membership_from_status(status, is_member) == expected
-
-
-class _Bot:
-    def __init__(self, exc):
-        self.exc = exc
-
-    async def get_chat_member(self, chat_id, user_id):
-        raise self.exc
-
-
-@pytest.mark.parametrize(
-    "exc,status,reason",
-    [
-        (TelegramBadRequest(method=GET, message="Bad Request: user not found"), Membership.NOT_MEMBER, "not_found"),
-        (TelegramBadRequest(method=GET, message="Bad Request: chat not found"), Membership.UNKNOWN, "group_config"),
-        (TelegramForbiddenError(method=GET, message="bot is not a member"), Membership.UNKNOWN, "group_config"),
-        (TelegramNetworkError(method=GET, message="timeout"), Membership.UNKNOWN, "api_unavailable"),
-        (TelegramServerError(method=GET, message="500"), Membership.UNKNOWN, "api_unavailable"),
-        (TelegramRetryAfter(method=GET, message="flood", retry_after=3), Membership.UNKNOWN, "api_unavailable"),
-    ],
-)
-async def test_membership_api_failures_are_not_treated_as_non_membership(exc, status, reason):
-    gateway = AiogramGateway(_Bot(exc))  # type: ignore[arg-type]
-    check = await gateway.membership(-100, 5)
-    assert (check.status, check.reason) == (status, reason)
 
 
 # --------------------------------------------------------------------------- config
@@ -179,7 +134,7 @@ def test_formula_injection_neutralised(value):
 
 def test_export_contains_no_years_or_phones(ctx):
     add_employee(ctx, '=HYPERLINK("http://evil")', 3, 4)
-    add_employee(ctx, "Обычный Сотрудник", 5, 6, link_user=700)
+    add_employee(ctx, "Обычный Сотрудник", 5, 6)
     data = export_employees(ctx.employees.all(), "ru")
     ws = load_workbook(io.BytesIO(data)).active
     cells = [str(c.value) for row in ws.iter_rows() for c in row if c.value is not None]
@@ -198,8 +153,8 @@ def _format(msg, *args, exc=None):
 
 def test_logs_redact_tokens_keys_and_codes():
     register_secret("super-secret-gemini-key")
-    out = _format("token %s key=%s link %s", FAKE_TOKEN, "super-secret-gemini-key", "reg_ABCDEFGH23")
-    assert FAKE_TOKEN not in out and "super-secret-gemini-key" not in out and "reg_ABCDEFGH23" not in out
+    out = _format("token %s key=%s", FAKE_TOKEN, "super-secret-gemini-key")
+    assert FAKE_TOKEN not in out and "super-secret-gemini-key" not in out
     assert FAKE_TOKEN.split(":")[1] not in out
 
 
@@ -289,11 +244,10 @@ def test_dynamic_translation_keys_exist():
     from birthday_bot.models import DeliveryStatus
 
     keys = [f"st_{s.value}" for s in DeliveryStatus]
-    keys += [f"membership_{m.value}" for m in Membership]
     keys += [f"source_{s}" for s in ("ai", "fallback", "manual")]
-    keys += [f"export_col_{c}" for c in ("name", "greeting", "day", "month", "active", "linked", "member")]
+    keys += [f"export_col_{c}" for c in ("name", "greeting", "day", "month", "active")]
     keys += [f"imp_st_{s}" for s in ("previewed", "applied", "cancelled", "failed", "expired")]
-    keys += [f"list_title_{k}" for k in ("all", "unlinked", "not_member", "inactive")]
+    keys += [f"list_title_{k}" for k in ("all", "inactive")]
     keys += [
         f"row_{c}"
         for c in (
@@ -319,7 +273,8 @@ def test_dynamic_translation_keys_exist():
         for c in (
             "import_expired",
             "import_stale",
-            "import_missing_too_many",
+            "replace_has_errors",
+            "replace_empty",
             "import_backup_failed",
             "import_apply_failed",
             "file_too_large",
@@ -340,11 +295,19 @@ def test_dynamic_translation_keys_exist():
             "message_language",
             "feb29_policy",
             "recovery_window_hours",
-            "unlinked_alert_days",
         )
     ]
     keys += [f"input_{k}" for k in INPUTS]
     keys += [f"gemini_{s}" for s in ("disabled", "paused", "error", "ok")]
+    keys += [
+        f"import_{x}_{m}"
+        for x in ("preview_title", "confirm_hint", "mode")
+        for m in ("merge", "replace")
+        if x != "mode"
+    ]
+    keys += [f"import_mode_{m}_selected" for m in ("merge", "replace")]
+    keys += [f"err_{c}" for c in ("reset_expired", "reset_backup_failed", "reset_failed")]
+    keys += [f"bk_reason_{r}" for r in ("daily", "manual", "pre_import", "pre_restore", "pre_migration", "pre_reset")]
     missing = [k for k in keys if k not in RU]
     assert not missing
 

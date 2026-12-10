@@ -8,19 +8,14 @@ from typing import Any
 
 from .clock import Clock, iso
 from .db import Database
-from .models import Delivery, DeliveryStatus, Employee, Membership
+from .models import Delivery, DeliveryStatus, Employee
 from .names import name_key
 
-_EMP_SELECT = """SELECT e.*, l.telegram_user_id, l.membership_status, l.membership_checked_at
-FROM employees e LEFT JOIN telegram_links l ON l.employee_id = e.id"""
+_EMP_SELECT = "SELECT e.* FROM employees e"
 
 
 class DuplicateEmployeeError(ValueError):
     pass
-
-
-class LinkConflictError(ValueError):
-    """The employee or the Telegram account is already linked elsewhere."""
 
 
 def _like_escape(text: str) -> str:
@@ -71,17 +66,11 @@ class EmployeeRepo:
         return [Employee.from_row(r) for r in self.db.fetchall(_EMP_SELECT + where + " ORDER BY e.full_name")]
 
     def page(self, *, kind: str, offset: int, limit: int) -> tuple[list[Employee], int]:
-        """kind: all | unlinked | not_member | inactive."""
-        where = {
-            "all": "e.is_active = 1",
-            "unlinked": "e.is_active = 1 AND l.telegram_user_id IS NULL",
-            "not_member": "e.is_active = 1 AND l.telegram_user_id IS NOT NULL AND l.membership_status != 'member'",
-            "inactive": "e.is_active = 0",
-        }[kind]
+        """kind: all | inactive."""
+        where = {"all": "e.is_active = 1", "inactive": "e.is_active = 0"}[kind]
         total = int(
             self.db.scalar(
-                "SELECT COUNT(*) FROM employees e LEFT JOIN telegram_links l ON l.employee_id=e.id WHERE "  # noqa: S608
-                + where  # fixed whitelist above, never user input
+                "SELECT COUNT(*) FROM employees e WHERE " + where  # noqa: S608 - fixed whitelist, never user input
             )
         )
         rows = self.db.fetchall(
@@ -108,16 +97,10 @@ class EmployeeRepo:
 
     def counts(self) -> dict[str, int]:
         row = self.db.fetchone(
-            """SELECT
-                 SUM(e.is_active) AS active,
-                 SUM(CASE WHEN e.is_active=1 AND l.telegram_user_id IS NOT NULL THEN 1 ELSE 0 END) AS linked,
-                 SUM(CASE WHEN e.is_active=1 AND l.telegram_user_id IS NULL THEN 1 ELSE 0 END) AS unlinked,
-                 SUM(CASE WHEN e.is_active=1 AND l.membership_status='member' THEN 1 ELSE 0 END) AS members,
-                 SUM(CASE WHEN e.is_active=0 THEN 1 ELSE 0 END) AS inactive
-               FROM employees e LEFT JOIN telegram_links l ON l.employee_id = e.id"""
+            "SELECT SUM(is_active) AS active, SUM(CASE WHEN is_active=0 THEN 1 ELSE 0 END) AS inactive FROM employees"
         )
         assert row is not None
-        return {k: int(row[k] or 0) for k in ("active", "linked", "unlinked", "members", "inactive")}
+        return {k: int(row[k] or 0) for k in ("active", "inactive")}
 
     # ---- writes ----------------------------------------------------------
     def add(self, full_name: str, greeting_name: str, month: int, day: int, source: str = "manual") -> int:
@@ -181,53 +164,6 @@ class EmployeeRepo:
 
     def revision(self) -> int:
         return int(self.db.scalar("SELECT value FROM settings WHERE key='employees_revision'") or 0)
-
-
-class LinkRepo:
-    def __init__(self, db: Database, clock: Clock) -> None:
-        self.db, self.clock = db, clock
-
-    def by_user(self, telegram_user_id: int) -> sqlite3.Row | None:
-        return self.db.fetchone("SELECT * FROM telegram_links WHERE telegram_user_id=?", (telegram_user_id,))
-
-    def by_employee(self, employee_id: int) -> sqlite3.Row | None:
-        return self.db.fetchone("SELECT * FROM telegram_links WHERE employee_id=?", (employee_id,))
-
-    def link(self, employee_id: int, telegram_user_id: int, via: str, by: int | None) -> None:
-        if self.by_employee(employee_id) is not None:
-            raise LinkConflictError("employee_already_linked")
-        if self.by_user(telegram_user_id) is not None:
-            raise LinkConflictError("user_already_linked")
-        try:
-            self.db.execute(
-                """INSERT INTO telegram_links(employee_id, telegram_user_id, linked_via, linked_by, linked_at)
-                   VALUES(?,?,?,?,?)""",
-                (employee_id, telegram_user_id, via, by, iso(self.clock.now())),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise LinkConflictError("conflict") from exc
-
-    def unlink(self, employee_id: int) -> bool:
-        return self.db.execute("DELETE FROM telegram_links WHERE employee_id=?", (employee_id,)).rowcount > 0
-
-    def set_membership(self, employee_id: int, status: Membership) -> None:
-        self.db.execute(
-            "UPDATE telegram_links SET membership_status=?, membership_checked_at=? WHERE employee_id=?",
-            (status.value, iso(self.clock.now()), employee_id),
-        )
-
-    def set_membership_by_user(self, telegram_user_id: int, status: Membership) -> int | None:
-        row = self.by_user(telegram_user_id)
-        if row is None:
-            return None
-        self.set_membership(row["employee_id"], status)
-        return int(row["employee_id"])
-
-    def linked_active(self) -> list[sqlite3.Row]:
-        return self.db.fetchall(
-            """SELECT l.* FROM telegram_links l JOIN employees e ON e.id = l.employee_id
-               WHERE e.is_active = 1 ORDER BY l.employee_id"""
-        )
 
 
 class AdminRepo:
@@ -435,7 +371,5 @@ __all__ = [
     "EmployeeRepo",
     "ImageRepo",
     "ImportBatchRepo",
-    "LinkConflictError",
-    "LinkRepo",
     "PrefsRepo",
 ]

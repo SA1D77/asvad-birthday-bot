@@ -93,7 +93,7 @@ async def test_disabled_without_key_makes_no_calls():
 
 
 async def test_prompt_contains_no_personal_data(ctx, fake_generate):
-    add_employee(ctx, "Секретов Секрет Секретович", 10, 12, link_user=500)
+    add_employee(ctx, "Секретов Секрет Секретович", 10, 12)
     await ctx.composer.compose("Секрет", "ru")
     await ctx.composer.compose("Секрет", "ru_uz")
     assert fake_generate.prompts

@@ -9,7 +9,6 @@ from enum import StrEnum
 
 class Role(StrEnum):
     NONE = "none"
-    EMPLOYEE = "employee"
     ADMIN = "admin"
     OWNER = "owner"
 
@@ -48,12 +47,6 @@ FINAL_STATUSES = (
 )
 
 
-class Membership(StrEnum):
-    MEMBER = "member"
-    NOT_MEMBER = "not_member"
-    UNKNOWN = "unknown"
-
-
 @dataclass(frozen=True)
 class Employee:
     id: int
@@ -63,13 +56,6 @@ class Employee:
     birth_day: int
     is_active: bool
     source: str
-    telegram_user_id: int | None = None
-    membership_status: str | None = None
-    membership_checked_at: str | None = None
-
-    @property
-    def linked(self) -> bool:
-        return self.telegram_user_id is not None
 
     @property
     def birthday_label(self) -> str:
@@ -77,7 +63,6 @@ class Employee:
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Employee:
-        keys = row.keys()
         return cls(
             id=row["id"],
             full_name=row["full_name"],
@@ -86,9 +71,6 @@ class Employee:
             birth_day=row["birth_day"],
             is_active=bool(row["is_active"]),
             source=row["source"],
-            telegram_user_id=row["telegram_user_id"] if "telegram_user_id" in keys else None,
-            membership_status=row["membership_status"] if "membership_status" in keys else None,
-            membership_checked_at=row["membership_checked_at"] if "membership_checked_at" in keys else None,
         )
 
 
