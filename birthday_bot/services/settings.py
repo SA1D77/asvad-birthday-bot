@@ -56,6 +56,7 @@ class SettingsService:
             "backup_retention_days": SettingSpec("30", _int_range(3, 365), owner_only=True),
             "group_chat_id": SettingSpec("", lambda v: v == "" or v.lstrip("-").isdigit(), owner_only=True),
             "group_title": SettingSpec("", _text(255), owner_only=True),
+            "group_pending": SettingSpec("", _text(64), owner_only=True),
             # Internal bookkeeping (not editable from the UI)
             "last_scheduler_run": SettingSpec("", _text(64)),
             "last_scheduler_success": SettingSpec("", _text(64)),

@@ -264,8 +264,13 @@ def test_dynamic_translation_keys_exist():
             "date_missing",
             "duplicate",
             "name_single_word",
-            "sheet_hidden",
+            "sheet_hidden_included",
             "sheet_month_mismatch",
+            "duplicate_other_sheet",
+            "filter_uncertain",
+            "date_day_conflict",
+            "date_month_conflict",
+            "date_year_conflict",
         )
     ]
     keys += [
@@ -275,6 +280,8 @@ def test_dynamic_translation_keys_exist():
             "import_stale",
             "replace_has_errors",
             "replace_empty",
+            "replace_ambiguous",
+            "import_count_mismatch",
             "import_backup_failed",
             "import_apply_failed",
             "file_too_large",
@@ -305,8 +312,38 @@ def test_dynamic_translation_keys_exist():
         for m in ("merge", "replace")
         if x != "mode"
     ]
-    keys += [f"import_mode_{m}_selected" for m in ("merge", "replace")]
-    keys += [f"err_{c}" for c in ("reset_expired", "reset_backup_failed", "reset_failed")]
+    keys += [f"imp_source_{s}" for s in ("monthly", "general", "all", "custom")]
+    keys += [f"imp_mode_name_{m}" for m in ("merge", "replace")]
+    keys += [f"imp_sheet_{k}" for k in ("hidden", "empty", "unusable")]
+    keys += [
+        f"err_{c}"
+        for c in (
+            "reset_expired",
+            "reset_backup_failed",
+            "reset_failed",
+            "reset_backup_mismatch",
+            "reset_state_changed",
+        )
+    ]
+    # v2.1.1 screens
+    from birthday_bot.services.gemini import KINDS
+
+    keys += [f"gemini_kind_{k}" for k in (*KINDS, "cooldown")]
+    keys += [f"gemini_help_{k}" for k in KINDS]
+    keys += [f"ready_{s}" for s in ("ready", "fallback", "auto_disabled", "not_configured", "telegram_problems")]
+    keys += ["ready_critical", "ready_missing_group", "ready_missing_employees"]
+    keys += [f"auto_err_{k}" for k in ("db", "employees", "schedule", "group")]
+    keys += [f"auto_warn_{k}" for k in ("group_unverified", "gemini")]
+    keys += [f"tgerr_{k}" for k in ("timeout", "connect_failed", "network", "server_error", "rate_limited")]
+    keys += [f"ntf_state_{k}" for k in ("ok", "unknown", "unreachable", "failing")]
+    categories = ("chat_not_found", "forbidden", "network", "rate_limited", "other")
+    keys += [f"ntf_reason_{k}" for k in categories]
+    keys += [f"ntf_test_fail_{k}" for k in categories]
+    keys += [f"group_problem_{k}" for k in ("bot_cannot_post", "bot_not_member", "chat_not_found", "chat_migrated")]
+    keys += ["group_problem_api_unavailable"]
+    keys += [
+        f"group_reason_{k}" for k in ("forbidden", "chat_not_found", "no_rights", "rate_limited", "connect_failed")
+    ]
     keys += [f"bk_reason_{r}" for r in ("daily", "manual", "pre_import", "pre_restore", "pre_migration", "pre_reset")]
     missing = [k for k in keys if k not in RU]
     assert not missing

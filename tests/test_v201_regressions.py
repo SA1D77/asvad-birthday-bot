@@ -46,12 +46,9 @@ def _employee_count(ctx) -> int:
 
 
 def _preview(tg: TG) -> tuple[SendMessage, int]:
-    """The preview message and its message_id."""
-    previews = [m for m in tg.session.sent() if isinstance(m.reply_markup, InlineKeyboardMarkup)]
-    assert previews, "no preview with inline buttons was sent"
-    msg = previews[-1]
-    message_id = next(mid for mid, info in tg.session.messages.items() if info["text"] == msg.text)
-    return msg, message_id
+    """The latest screen with inline buttons (the preview) and its message_id."""
+    message_id, markup, text = tg.screen()
+    return SendMessage(chat_id=OWNER_ID, text=text, reply_markup=markup), message_id
 
 
 def _button(markup: InlineKeyboardMarkup, act: str) -> str:
@@ -83,14 +80,16 @@ async def test_reproduces_production_error_editing_reply_keyboard_message(tg):
 async def test_import_preview_is_delivered_and_applies_only_on_confirmation(tg, ctx):
     await tg.message(OWNER_ID, t("ru", "menu_import"))
     await tg.document(OWNER_ID, _sample_workbook())
-
+    # the analysis is a new message: the status line before it carries a reply keyboard
     assert not [m for m in tg.session.calls if isinstance(m, EditMessageText)]
-    preview, preview_id = _preview(tg)
-    assert t("ru", "import_preview_title_merge") in preview.text
+    await tg.choose_default_source(OWNER_ID)
+    await tg.press(OWNER_ID, "mode", "merge")
+    _, _, preview_text = tg.screen()
+    assert t("ru", "import_preview_title_merge") in preview_text
     assert _employee_count(ctx) == 0  # nothing written before confirmation
     assert _batches(ctx) == ["previewed"]
 
-    await tg.callback(OWNER_ID, _button(preview.reply_markup, "apply"), message_id=preview_id)
+    await tg.press(OWNER_ID, "apply")
     assert _employee_count(ctx) == 36
     assert _batches(ctx) == ["applied"]
     assert t("ru", "import_done").split("{")[0][:10] in tg.session.texts()[-1]
@@ -98,13 +97,14 @@ async def test_import_preview_is_delivered_and_applies_only_on_confirmation(tg, 
 
 async def test_import_cancel_from_preview(tg, ctx):
     await tg.message(OWNER_ID, t("ru", "menu_import"))
-    await tg.document(OWNER_ID, _sample_workbook())
-    preview, preview_id = _preview(tg)
-    await tg.callback(OWNER_ID, _button(preview.reply_markup, "cancel"), message_id=preview_id)
+    await tg.import_file(OWNER_ID, _sample_workbook())
+    preview_id, preview_markup, _ = tg.screen()
+    apply = _button(preview_markup, "apply")
+    await tg.press(OWNER_ID, "cancel")
     assert _batches(ctx) == ["cancelled"]
     assert _employee_count(ctx) == 0
     # a stale "apply" press after cancelling changes nothing
-    await tg.callback(OWNER_ID, _button(preview.reply_markup, "apply"), message_id=preview_id)
+    await tg.callback(OWNER_ID, apply, message_id=preview_id)
     assert _employee_count(ctx) == 0
 
 
@@ -116,7 +116,7 @@ async def test_failed_preview_closes_batch_and_commits_nothing(tg, ctx):
     await tg.document(OWNER_ID, _sample_workbook())
     assert _batches(ctx) == ["failed"]
     assert _employee_count(ctx) == 0
-    assert tg.session.texts()[-1] == t("ru", "err_generic")  # the admin is told, not left hanging
+    assert tg.session.texts()[-1] == t("ru", "err_telegram_network")  # the admin is told, not left hanging
     actions = [r["action"] for r in ctx.audit.recent(10)]
     assert "import_failed" in actions
     with pytest.raises(Exception, match="import_expired"):
@@ -152,7 +152,7 @@ async def test_long_preview_is_clipped_without_breaking_html(tg, ctx, monkeypatc
     monkeypatch.setattr("birthday_bot.bot.handlers.import_excel.PREVIEW_LINES", 500)  # force an oversized preview
     long_name = "Тест & <Компания> " + "Оченьдлиннаяфамилия " * 18
     rows = [["ФИО", "Дата рождения"]] + [[f"{long_name}{i}", "01.01"] for i in range(60)]
-    await tg.document(OWNER_ID, make_workbook({"Январь": rows}))
+    await tg.import_file(OWNER_ID, make_workbook({"Январь": rows}))
     preview, _ = _preview(tg)  # the fake Telegram rejects >4096 chars or broken HTML
     assert len(preview.text) <= MESSAGE_LIMIT
     assert telegram_html_ok(preview.text)
@@ -365,6 +365,7 @@ async def test_check_group_classification(bot, expected):
 
 async def test_setgroup_reports_missing_posting_rights_to_owner(tg, ctx, gateway):
     gateway.group_check = GroupCheck(False, False, "bot_cannot_post", "Corporate")
+    ctx.settings.set("group_chat_id", "")  # first-time binding (replacing a group needs a confirmation)
     await tg.message(OWNER_ID, "/setgroup", chat_id=GROUP_ID - 1, chat_type="supergroup")
     assert ctx.settings.group_chat_id == GROUP_ID - 1
     owner_texts = [text for uid, text in gateway.direct_messages if uid == OWNER_ID]

@@ -50,7 +50,7 @@ async def test_gives_up_after_max_retries():
     "err,kind",
     [
         (ApiErr(400, "API key not valid"), "invalid_credentials"),
-        (ApiErr(403, "permission denied"), "invalid_credentials"),
+        (ApiErr(403, "permission denied"), "permission_denied"),
         (ApiErr(404, "model not found"), "model_unavailable"),
         (ApiErr(429, "Quota exceeded per day"), "quota_exhausted"),
     ],
@@ -64,7 +64,7 @@ async def test_non_retryable_errors_pause_integration(err, kind):
     assert client.status.startswith("paused")
     assert await client.generate_wishes("ru") is None  # circuit open: no API call
     assert client.stats.requests == 1
-    clock.t += 4000
+    clock.t += 2 * 86400  # longest pause: a daily quota waits for the next reset
     assert await client.generate_wishes("ru") == GOOD_RU
     assert classify_gemini_error(err)[0] == kind
 

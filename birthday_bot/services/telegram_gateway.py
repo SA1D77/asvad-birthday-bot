@@ -33,6 +33,7 @@ from aiogram.exceptions import (
 from aiohttp import ClientConnectorError
 
 LOG = logging.getLogger(__name__)
+REQUEST_TIMEOUT = 30
 
 
 class NotDeliveredError(Exception):
@@ -116,8 +117,19 @@ class AiogramGateway:
         return GroupCheck(can_post, False, "" if can_post else "bot_cannot_post", title)
 
     @staticmethod
-    def make_bot(token: str) -> Bot:
-        return Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
+    def make_bot(token: str, health: Any = None) -> Bot:
+        from aiogram.client.session.aiohttp import AiohttpSession
+
+        from .telegram_retry import SafeRetryMiddleware
+
+        # Request timeout (seconds) for ordinary API calls; long polling adds its own wait on top.
+        session = AiohttpSession(timeout=REQUEST_TIMEOUT)
+        session.middleware(SafeRetryMiddleware(health))
+        return Bot(
+            token,
+            session=session,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
+        )
 
     async def send_message(self, chat_id: int, html: str, reply_markup: Any = None) -> int:
         try:

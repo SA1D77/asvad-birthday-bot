@@ -10,7 +10,7 @@ import pytest
 from aiogram.methods import GetChatMember, SendMessage
 from aiogram.types import InlineKeyboardMarkup
 
-from birthday_bot.bot.callbacks import Dbm, Imp, Nav, Set
+from birthday_bot.bot.callbacks import Dbm, Imp, Set
 from birthday_bot.context import build_context
 from birthday_bot.db import Database
 from birthday_bot.i18n import t
@@ -229,28 +229,22 @@ async def test_replace_requires_second_confirmation_in_the_bot(tg, ctx):
     add_employee(ctx, "Остаётся Сотрудник", 1, 1)
     add_employee(ctx, "Уходит Сотрудник", 2, 2)
     await tg.message(OWNER_ID, t("ru", "menu_import"))
-    await tg.callback(OWNER_ID, Nav(to="imp_mode", arg="replace").pack())
-    await tg.document(OWNER_ID, make_workbook({"S": [HDR, ["Остаётся Сотрудник", "01.01.1990"]]}))
-    preview = [m for m in tg.session.sent() if isinstance(m.reply_markup, InlineKeyboardMarkup)][-1]
-    assert t("ru", "import_preview_title_replace") in preview.text
-    acts = {Imp.unpack(b.callback_data).act for row in preview.reply_markup.inline_keyboard for b in row}
-    assert "apply" not in acts and "ask_replace" in acts  # no one-click replacement
-    batch = Imp.unpack(preview.reply_markup.inline_keyboard[0][0].callback_data).id
-    # a forged one-step "apply" on a replace plan changes nothing
+    await tg.import_file(OWNER_ID, make_workbook({"S": [HDR, ["Остаётся Сотрудник", "01.01.1990"]]}), mode="replace")
+    _, markup, text = tg.screen()
+    assert t("ru", "import_preview_title_replace") in text
+    acts = {Imp.unpack(b.callback_data).act for row in markup.inline_keyboard for b in row}
+    assert "apply" not in acts and "ask" in acts  # no one-click replacement
+    ask = tg.button("ask")
     from birthday_bot.bot.callbacks import now_minutes
 
-    await tg.callback(OWNER_ID, Imp(act="apply", id=batch, ts=now_minutes()).pack())
+    # a forged one-step "apply" on a replace plan changes nothing, even with the right token
+    forged = Imp.unpack(ask).model_copy(update={"act": "apply", "ts": now_minutes()})
+    await tg.callback(OWNER_ID, forged.pack())
     assert ctx.employees.counts() == {"active": 2, "inactive": 0}
     # first confirmation only shows the dialog
-    await tg.callback(OWNER_ID, Imp(act="ask_replace", id=batch, ts=now_minutes()).pack())
+    await tg.press(OWNER_ID, "ask")
     assert ctx.employees.counts() == {"active": 2, "inactive": 0}
-    confirm = next(
-        b.callback_data
-        for row in _markup(tg).inline_keyboard
-        for b in row
-        if b.callback_data and b.callback_data.startswith("c:imp_replace")
-    )
-    await tg.callback(OWNER_ID, confirm)
+    await tg.press(OWNER_ID, "confirm")
     assert ctx.employees.counts() == {"active": 1, "inactive": 1}
     assert len(ctx.employees.all(active=None)) == 2  # deactivated, not deleted
 

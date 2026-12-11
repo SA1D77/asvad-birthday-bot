@@ -16,8 +16,9 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from ...context import AppContext
 from ...i18n import t
 from ...services.employee_reset import ResetError
-from ..callbacks import Dbm, Set, is_fresh, now_minutes
+from ..callbacks import Bk, Dbm, Set, is_fresh, now_minutes
 from ..middlewares import IsOwner
+from ..telegram_safety import report_after_commit
 from ..ui import answer_cb, show
 
 router = Router(name="database")
@@ -33,17 +34,21 @@ def _summary_text(ctx: AppContext, lang: str) -> str:
         "db_summary",
         employees=s.employees,
         active=s.active,
+        inactive=s.inactive,
         deliveries=s.deliveries,
         pending=s.pending_deliveries,
         batches=s.import_batches,
+        auto=t(lang, "on" if ctx.settings.get_bool("auto_enabled") else "off"),
     )
 
 
-@router.callback_query(Dbm.filter(F.act == "home"))
+@router.callback_query(Dbm.filter(F.act.in_({"home", "state"})))
 async def database_menu(query: CallbackQuery, ctx: AppContext, lang: str) -> None:
     ctx.reset.revoke_token(query.from_user.id)
     b = InlineKeyboardBuilder()
     b.button(text=t(lang, "btn_db_clear"), callback_data=Dbm(act="ask1"))
+    b.button(text=t(lang, "btn_db_state"), callback_data=Dbm(act="state"))
+    b.button(text=t(lang, "btn_db_backups"), callback_data=Bk(act="home"))
     b.button(text=t(lang, "btn_back"), callback_data=Set(act="home"))
     b.adjust(1)
     await answer_cb(query)
@@ -96,14 +101,21 @@ async def run_reset(query: CallbackQuery, callback_data: Dbm, ctx: AppContext, l
         await show(query, t(lang, f"err_{exc.code}", _default=t(lang, "err_generic")))
         return
     s = outcome.summary
-    await show(
+    now = ctx.reset.summary()
+    # Committed. A Telegram failure while reporting it must never look like a failed reset, and the
+    # single-use token is already spent, so a repeated press cannot clear newly imported data.
+    await report_after_commit(
         query,
+        lang,
         t(
             lang,
             "db_cleared",
             employees=s.employees,
             deliveries=s.deliveries,
             batches=s.import_batches,
+            active=now.active,
+            inactive=now.inactive,
+            pending=now.pending_deliveries,
             backup=html.escape(outcome.backup_file),
         ),
     )

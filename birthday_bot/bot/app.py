@@ -19,6 +19,7 @@ from .handlers import (
     deliveries,
     employees,
     fallback,
+    gemini_admin,
     group,
     import_excel,
     preview,
@@ -26,6 +27,7 @@ from .handlers import (
     status,
 )
 from .middlewares import ContextMiddleware, MenuResetMiddleware, RateLimitMiddleware
+from .telegram_safety import error_category, is_expired_interaction, is_transient
 from .ui import all_menu_labels
 
 LOG = logging.getLogger(__name__)
@@ -65,6 +67,7 @@ def build_dispatcher(ctx: AppContext) -> Dispatcher:
         status.router,
         backups.router,
         database.router,
+        gemini_admin.router,
         fallback.router,
     )
     for router in routers:
@@ -79,23 +82,37 @@ def build_dispatcher(ctx: AppContext) -> Dispatcher:
 
     @dp.errors()
     async def on_error(event: ErrorEvent) -> bool:
-        LOG.error(
-            "Unhandled error while processing an update: %s", type(event.exception).__name__, exc_info=event.exception
-        )
-        await ctx.notifier.notify(
-            "handler_error",
-            "notify_handler_error",
-            owners_only=True,
-            min_interval=3600,
-            error=type(event.exception).__name__,
-        )
+        exc = event.exception
         update: Any = event.update
+        if is_expired_interaction(exc):
+            # An old button or an unchanged message: nothing failed, nothing to report.
+            LOG.info("Ignored stale Telegram interaction (%s)", error_category(exc))
+            return True
+        transient = is_transient(exc)
         target = update.message or (update.callback_query.message if update.callback_query else None)
+        if transient:
+            category = error_category(exc)
+            ctx.api_health.record(category)
+            LOG.warning("Temporary Telegram API problem while processing an update (%s)", category)
+            text_key = "err_telegram_network"
+        else:
+            LOG.error("Unhandled error while processing an update: %s", type(exc).__name__, exc_info=exc)
+            await ctx.notifier.notify(
+                "handler_error",
+                "notify_handler_error",
+                owners_only=True,
+                min_interval=3600,
+                error=type(exc).__name__,
+            )
+            text_key = "err_generic"
         if target is not None and getattr(target.chat, "type", "") == "private":
+            user_id = target.chat.id
+            # Unauthorized users only ever get the neutral message, never technical details.
+            key = text_key if ctx.role(user_id).is_admin else "err_generic"
             try:
-                await target.answer(t(ctx.language(target.chat.id), "err_generic"))
-            except Exception:
-                LOG.debug("Could not report error to user", exc_info=True)
+                await target.answer(t(ctx.language(user_id), key))
+            except Exception as report_exc:
+                LOG.debug("Could not report error to user (%s)", error_category(report_exc))
         return True
 
     return dp

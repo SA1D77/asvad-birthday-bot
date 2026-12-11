@@ -29,9 +29,9 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..clock import Clock
+from ..clock import Clock, iso
 from ..db import Database
-from ..repositories import AuditRepo, EmployeeRepo
+from ..repositories import AuditRepo, EmployeeRepo, raise_id_floors
 from .backup import BackupService
 from .importer import ImportService
 from .settings import SettingsService
@@ -54,6 +54,15 @@ class ResetSummary:
     deliveries: int
     pending_deliveries: int
     import_batches: int
+    revision: int = 0
+
+    @property
+    def inactive(self) -> int:
+        return self.employees - self.active
+
+    @property
+    def counts(self) -> tuple[int, int, int]:
+        return (self.employees, self.deliveries, self.import_batches)
 
 
 @dataclass(frozen=True)
@@ -117,6 +126,7 @@ class EmployeeResetService:
             deliveries=int(row["deliveries"]),
             pending_deliveries=int(row["pending"]),
             import_batches=int(row["batches"]),
+            revision=self.employees.revision(),
         )
 
     # ---- reset --------------------------------------------------------------
@@ -139,6 +149,10 @@ class EmployeeResetService:
                 raise ResetError("reset_backup_failed") from exc
             try:
                 self._clear(actor_id, before, info.name)
+            except ResetError as exc:
+                LOG.warning("Employee database reset aborted before commit (%s); nothing was deleted", exc.code)
+                self._abort(actor_id, auto_was_enabled, exc.code)
+                raise
             except Exception as exc:
                 LOG.exception("Employee database reset failed; transaction rolled back")
                 self._abort(actor_id, auto_was_enabled, "clear")
@@ -167,6 +181,12 @@ class EmployeeResetService:
 
     def _clear(self, actor_id: int, before: ResetSummary, backup_name: str) -> None:
         with self.db.transaction() as conn:
+            # The data being cleared must be exactly the data in the verified backup: a manual edit
+            # made while the backup was written aborts the reset (nothing is deleted).
+            now = self.summary()
+            if now.counts != before.counts or now.revision != before.revision:
+                raise ResetError("reset_state_changed")
+            raise_id_floors(self.db, iso(self.clock.now()))  # ids of deleted rows are never reused
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "registration_codes" in tables:
                 conn.execute("DELETE FROM registration_codes")
@@ -176,6 +196,9 @@ class EmployeeResetService:
             conn.execute("DELETE FROM employees")
             conn.execute("DELETE FROM import_batches")
             self.employees.bump_revision()  # stale import previews and cards stop working
+            after = self.summary()
+            if after.employees or after.deliveries or after.import_batches:
+                raise ResetError("reset_failed")  # verified before commit
             self.audit.log(
                 actor_id,
                 "employee_reset",

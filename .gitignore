@@ -19,6 +19,7 @@ bot.lock
 *.xls
 *.csv
 !examples/sample_employees.xlsx
+!examples/sample_mixed_sheets.xlsx
 
 # Python / tooling
 __pycache__/

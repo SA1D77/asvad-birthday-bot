@@ -18,6 +18,41 @@ class DuplicateEmployeeError(ValueError):
     pass
 
 
+# Row ids referenced by Telegram buttons (employee cards, deliveries, import previews) must never
+# be reused: SQLite (without AUTOINCREMENT) restarts at 1 after a table is emptied, so an old
+# button could otherwise act on a new, unrelated record. The employee database reset stores the
+# highest id ever used as a floor; new rows then always get a larger id.
+_ID_TABLES = {
+    "employees": "SELECT COALESCE(MAX(id), 0) FROM employees",
+    "deliveries": "SELECT COALESCE(MAX(id), 0) FROM deliveries",
+    "import_batches": "SELECT COALESCE(MAX(id), 0) FROM import_batches",
+}
+
+
+def id_floor_key(table: str) -> str:
+    return f"id_floor_{table}"
+
+
+def next_row_id(db: Database, table: str) -> int | None:
+    """Explicit id for a new row when a floor exists (after a reset), else None (SQLite default)."""
+    floor = db.scalar("SELECT value FROM settings WHERE key=?", (id_floor_key(table),))
+    if floor is None:
+        return None
+    return max(int(floor), int(db.scalar(_ID_TABLES[table]) or 0)) + 1
+
+
+def raise_id_floors(db: Database, now_iso: str) -> None:
+    """Remember the highest ids in use (call inside the reset transaction, before deleting)."""
+    for table, query in _ID_TABLES.items():
+        current = int(db.scalar(query) or 0)
+        previous = int(db.scalar("SELECT value FROM settings WHERE key=?", (id_floor_key(table),)) or 0)
+        db.execute(
+            """INSERT INTO settings(key, value, updated_at) VALUES(?,?,?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+            (id_floor_key(table), str(max(current, previous)), now_iso),
+        )
+
+
 def _like_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -107,9 +142,19 @@ class EmployeeRepo:
         now = iso(self.clock.now())
         try:
             cur = self.db.execute(
-                """INSERT INTO employees(full_name, name_key, greeting_name, birth_month, birth_day, source,
-                   created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)""",
-                (full_name, name_key(full_name), greeting_name, month, day, source, now, now),
+                """INSERT INTO employees(id, full_name, name_key, greeting_name, birth_month, birth_day, source,
+                   created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (
+                    next_row_id(self.db, "employees"),
+                    full_name,
+                    name_key(full_name),
+                    greeting_name,
+                    month,
+                    day,
+                    source,
+                    now,
+                    now,
+                ),
             )
         except sqlite3.IntegrityError as exc:
             raise DuplicateEmployeeError(full_name) from exc
@@ -220,9 +265,9 @@ class DeliveryRepo:
         now = iso(self.clock.now())
         year = int(occasion_date[:4])
         self.db.execute(
-            """INSERT OR IGNORE INTO deliveries(employee_id, occasion_date, year, status, created_at, updated_at)
-               VALUES(?,?,?,'pending',?,?)""",
-            (employee_id, occasion_date, year, now, now),
+            """INSERT OR IGNORE INTO deliveries(id, employee_id, occasion_date, year, status, created_at,
+               updated_at) VALUES(?,?,?,?,'pending',?,?)""",
+            (next_row_id(self.db, "deliveries"), employee_id, occasion_date, year, now, now),
         )
         delivery = self.for_employee_year(employee_id, year)
         assert delivery is not None
@@ -316,10 +361,35 @@ class ImportBatchRepo:
 
     def create(self, uploaded_by: int, file_name: str, stats: dict[str, Any]) -> int:
         cur = self.db.execute(
-            "INSERT INTO import_batches(uploaded_by, file_name, status, stats_json, created_at) VALUES(?,?,?,?,?)",
-            (uploaded_by, file_name[:120], "previewed", json.dumps(stats, ensure_ascii=False), iso(self.clock.now())),
+            """INSERT INTO import_batches(id, uploaded_by, file_name, status, stats_json, created_at)
+               VALUES(?,?,?,?,?,?)""",
+            (
+                next_row_id(self.db, "import_batches"),
+                uploaded_by,
+                file_name[:120],
+                "previewed",
+                json.dumps(stats, ensure_ascii=False),
+                iso(self.clock.now()),
+            ),
         )
         return int(cur.lastrowid or 0)
+
+    def update_stats(self, batch_id: int, stats: dict[str, Any]) -> None:
+        self.db.execute(
+            "UPDATE import_batches SET stats_json=? WHERE id=? AND status='previewed'",
+            (json.dumps(stats, ensure_ascii=False), batch_id),
+        )
+
+    def applied_with_hash(self, file_hash: str) -> sqlite3.Row | None:
+        """The latest applied import of a file with this SHA-256 (repeated-upload detection)."""
+        return self.db.fetchone(
+            """SELECT * FROM import_batches WHERE status='applied'
+               AND json_extract(stats_json, '$.file_sha256') = ? ORDER BY id DESC LIMIT 1""",
+            (file_hash,),
+        )
+
+    def last_applied(self) -> sqlite3.Row | None:
+        return self.db.fetchone("SELECT * FROM import_batches WHERE status='applied' ORDER BY id DESC LIMIT 1")
 
     def finish(
         self, batch_id: int, status: str, stats: dict[str, Any] | None = None, backup_file: str | None = None

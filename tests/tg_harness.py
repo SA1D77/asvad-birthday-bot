@@ -37,6 +37,7 @@ from aiogram.types import (
     Document,
     File,
     ForceReply,
+    InlineKeyboardMarkup,
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -112,6 +113,7 @@ class FakeTelegram(BaseSession):
         self.messages: dict[int, dict[str, Any]] = {}  # message_id -> {"reply_kb": bool, "text": str}
         self.files: dict[str, bytes] = {}
         self.failures: list[tuple[Callable[[TelegramMethod[Any]], bool], Exception]] = []
+        self.screens: list[tuple[int, InlineKeyboardMarkup, str]] = []  # (message_id, markup, text) shown
 
     def fail_when(self, predicate: Callable[[TelegramMethod[Any]], bool], exc: Exception) -> None:
         self.failures.append((predicate, exc))
@@ -139,6 +141,8 @@ class FakeTelegram(BaseSession):
             message_id = next(_ids)
             reply_kb = isinstance(method.reply_markup, (ReplyKeyboardMarkup, ReplyKeyboardRemove, ForceReply))
             self.messages[message_id] = {"reply_kb": reply_kb, "text": method.text}
+            if isinstance(method.reply_markup, InlineKeyboardMarkup):
+                self.screens.append((message_id, method.reply_markup, method.text))
             return self._message(message_id, int(method.chat_id), method.text).as_(bot)
         if isinstance(method, EditMessageText):
             stored = self.messages.get(int(method.message_id or 0))
@@ -150,6 +154,8 @@ class FakeTelegram(BaseSession):
             if stored["text"] == method.text and method.reply_markup is None:
                 raise self._bad(method, "message is not modified")
             stored["text"] = method.text
+            if isinstance(method.reply_markup, InlineKeyboardMarkup):
+                self.screens.append((int(method.message_id or 0), method.reply_markup, method.text))
             return self._message(int(method.message_id or 0), int(method.chat_id or 0), method.text).as_(bot)
         if isinstance(method, SendDocument):
             return self._message(next(_ids), int(method.chat_id), None)
@@ -218,6 +224,61 @@ class TG:
             document=Document(file_id=file_id, file_unique_id=file_id, file_name=file_name, file_size=len(data)),
         )
         await self.dp.feed_update(self.bot, Update(update_id=next(_ids), message=msg))
+
+    def screen(self) -> tuple[int, InlineKeyboardMarkup, str]:
+        """The latest message shown with inline buttons: (message_id, markup, text)."""
+        assert self.session.screens, "no inline keyboard was shown"
+        return self.session.screens[-1]
+
+    def button(self, act: str, arg: str | None = None, prefix: str = "i") -> str:
+        """callback_data of the button with this action on the latest screen."""
+        from birthday_bot.bot.callbacks import Imp
+
+        _, markup, _ = self.screen()
+        for row in markup.inline_keyboard:
+            for b in row:
+                data = b.callback_data or ""
+                if not data.startswith(prefix + ":"):
+                    continue
+                if prefix == "i":
+                    cb = Imp.unpack(data)
+                    if cb.act == act and (arg is None or cb.arg == arg):
+                        return data
+                elif data.split(":")[1] == act:
+                    return data
+        raise AssertionError(f"no {act!r} button on the latest screen")
+
+    def has_button(self, act: str, arg: str | None = None) -> bool:
+        try:
+            self.button(act, arg)
+        except AssertionError:
+            return False
+        return True
+
+    async def press(self, user_id: int, act: str, arg: str | None = None) -> None:
+        message_id, _, _ = self.screen()
+        await self.callback(user_id, self.button(act, arg), message_id=message_id)
+
+    async def import_file(
+        self, user_id: int, data: bytes, source: str | None = None, mode: str = "merge", sheet: str | None = None
+    ) -> None:
+        """Upload a workbook and walk the dialog to the preview (source: monthly/general/all/sheet)."""
+        await self.document(user_id, data)
+        if sheet is not None:
+            await self.press(user_id, "sheet", sheet)
+        elif source is not None:
+            await self.press(user_id, "src", source)
+        else:
+            await self.choose_default_source(user_id)
+        await self.press(user_id, "mode", mode)
+
+    async def choose_default_source(self, user_id: int) -> None:
+        """Pick the broadest offered source: all sheets, else monthly, else general, else the only sheet."""
+        for act, arg in (("src", "all"), ("src", "monthly"), ("src", "general"), ("sheet", None)):
+            if self.has_button(act, arg):
+                await self.press(user_id, act, arg)
+                return
+        raise AssertionError("no source button on the analysis screen")
 
     async def callback(self, user_id: int, data: str, message_id: int | None = None) -> None:
         """Press an inline button. ``message_id`` targets a real earlier message (default: a fresh one)."""

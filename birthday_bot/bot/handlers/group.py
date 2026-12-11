@@ -13,10 +13,12 @@ from aiogram import F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.filters import Command
 from aiogram.types import ChatMemberUpdated, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ...context import AppContext
 from ...i18n import t
 from ...models import Role
+from ..callbacks import Grp, Set, now_minutes
 
 LOG = logging.getLogger(__name__)
 router = Router(name="group")
@@ -32,6 +34,32 @@ async def set_group(message: Message, ctx: AppContext, role: Role, lang: str) ->
     if role != Role.OWNER or message.from_user is None:
         return  # silently ignore: do not reveal anything in the group
     chat = message.chat
+    current = ctx.settings.group_chat_id
+    if current is not None and current != chat.id:
+        # Replacing a working group must be a deliberate decision: ask in private, never here.
+        minute = now_minutes()
+        ctx.settings.set("group_pending", f"{chat.id}|{minute}", message.from_user.id)
+        lang_owner = ctx.language(message.from_user.id)
+        kb = InlineKeyboardBuilder()
+        kb.button(text=t(lang_owner, "btn_grp_replace"), callback_data=Grp(act="replace", ts=minute))
+        kb.button(text=t(lang_owner, "btn_cancel"), callback_data=Set(act="group"))
+        kb.adjust(1)
+        try:
+            await ctx.gateway.send_message(
+                message.from_user.id,
+                t(
+                    lang_owner,
+                    "grp_replace_confirm",
+                    old=html.escape(ctx.settings.get("group_title") or str(current)),
+                    new=html.escape(chat.title or str(chat.id)),
+                ),
+                kb.as_markup(),
+            )
+            await message.reply(t(lang, "grp_replace_check_private"))
+        except Exception as exc:  # the owner never opened the bot privately, or a network problem
+            LOG.warning("Could not ask the owner to confirm the group change (%s)", type(exc).__name__)
+            await message.reply(t(lang, "grp_replace_open_private"))
+        return
     ctx.settings.set("group_chat_id", str(chat.id), message.from_user.id)
     ctx.settings.set("group_title", (chat.title or "")[:255], message.from_user.id)
     ctx.audit.log(message.from_user.id, "group_set", f"chat:{chat.id}")

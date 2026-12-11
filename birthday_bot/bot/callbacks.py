@@ -36,9 +36,13 @@ class Dlv(CallbackData, prefix="d"):
 
 
 class Imp(CallbackData, prefix="i"):
+    """Import dialog. ``tok`` is the session's current single-use token (rotated on every change)."""
+
     act: str
     id: int
     ts: int
+    tok: str = ""
+    arg: str = ""
 
 
 class Cfm(CallbackData, prefix="c"):
@@ -75,3 +79,23 @@ class Dbm(CallbackData, prefix="m"):
 
 class Lang(CallbackData, prefix="l"):
     code: str
+
+
+class Gm(CallbackData, prefix="g"):
+    """Google Gemini settings and diagnostics (owner only)."""
+
+    act: str
+
+
+class Grp(CallbackData, prefix="r"):
+    """Corporate group screen (owner only). ``ts`` guards the test-message confirmation."""
+
+    act: str
+    ts: int = 0
+
+
+class Ntf(CallbackData, prefix="f"):
+    """Administrator notification status (owner only)."""
+
+    act: str
+    uid: int = 0

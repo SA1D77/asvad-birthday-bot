@@ -3,20 +3,34 @@
 from __future__ import annotations
 
 import html
+from datetime import datetime
 
 from aiogram import F, Router
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from ...clock import parse_iso
 from ...context import AppContext
 from ...i18n import t
 from ...models import Role
-from ..callbacks import Cfm, Dbm, Lang, Set, is_fresh, now_minutes
+from ...services.telegram_gateway import AmbiguousDeliveryError, NotDeliveredError
+from ..callbacks import Cfm, Dbm, Gm, Grp, Lang, Ntf, Set, is_fresh, now_minutes
 from ..middlewares import IsAdmin
+from ..readiness import auto_enable_problems
 from ..states import AddAdmin, AddImage, SettingInput
-from ..ui import answer_cb, back_button, cancel_keyboard, labels, menu_for, pick_user_keyboard, show, yes_no
+from ..ui import (
+    answer_cb,
+    back_button,
+    cancel_keyboard,
+    labels,
+    menu_for,
+    pick_user_keyboard,
+    plain_excerpt,
+    show,
+    yes_no,
+)
 
 router = Router(name="settings")
 router.message.filter(F.chat.type == "private", IsAdmin)
@@ -71,6 +85,7 @@ async def settings_menu(
     if role == Role.OWNER:
         b.button(text=t(lang, "set_admins"), callback_data=Set(act="admins"))
         b.button(text=t(lang, "set_group"), callback_data=Set(act="group"))
+        b.button(text=t(lang, "set_gemini"), callback_data=Gm(act="home"))
         b.button(text=t(lang, "set_database"), callback_data=Dbm(act="home"))
         b.button(
             text=t(lang, "set_backup_retention_days", value=s.get("backup_retention_days")),
@@ -85,6 +100,12 @@ async def settings_menu(
     await show(event, t(lang, "settings_title", tz=ctx.config.timezone_name), b.as_markup())
 
 
+def _settings_back(lang: str) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.row(back_button(lang).model_copy(update={"callback_data": Set(act="home").pack()}))
+    return b.as_markup()
+
+
 @router.callback_query(Set.filter(F.act == "toggle"))
 async def toggle(
     query: CallbackQuery, callback_data: Set, ctx: AppContext, lang: str, role: Role, state: FSMContext
@@ -94,10 +115,22 @@ async def toggle(
         await query.answer(t(lang, "access_denied"), show_alert=True)
         return
     new = "0" if ctx.settings.get_bool(key) else "1"
-    missing_setup = ctx.settings.group_chat_id is None or ctx.employees.counts()["active"] == 0
-    if key == "auto_enabled" and new == "1" and missing_setup:
-        await query.answer(t(lang, "auto_requirements"), show_alert=True)
-        return
+    if key == "auto_enabled" and new == "1":
+        # Validate before publishing anything automatically (Gemini is optional: templates exist).
+        blocking, warnings = await auto_enable_problems(ctx)
+        if blocking:
+            await answer_cb(query)
+            text = t(lang, "auto_blocked") + "\n\n" + "\n".join("• " + t(lang, k) for k in blocking)
+            await show(query, text, _settings_back(lang))
+            return
+        if warnings:
+            with ctx.db.transaction():
+                ctx.settings.set(key, new, query.from_user.id)
+                ctx.audit.log(query.from_user.id, "setting_change", key, value=new)
+            await answer_cb(query, t(lang, "saved"))
+            text = t(lang, "auto_enabled_with_warnings") + "\n\n" + "\n".join("• " + t(lang, k) for k in warnings)
+            await show(query, text, _settings_back(lang))
+            return
     if key == "images_enabled" and new == "1" and not ctx.images.active():
         await query.answer(t(lang, "images_none"), show_alert=True)
         return
@@ -279,16 +312,55 @@ async def admins_menu(query: CallbackQuery, ctx: AppContext, lang: str, role: Ro
     rows = ctx.admins.all()
     b = InlineKeyboardBuilder()
     b.button(text=t(lang, "btn_add_admin"), callback_data=Set(act="admin_add"))
+    lines = [t(lang, "admins_owners_head")]
+    for owner_id in sorted(ctx.config.owner_ids):
+        lines.append(notify_state_line(ctx, lang, owner_id))
+        b.button(text=t(lang, "btn_ntf_test", uid=owner_id), callback_data=Ntf(act="test", uid=owner_id))
+    lines.append("")
+    lines.append(t(lang, "admins_admins_head", n=len(rows)))
     for r in rows:
+        uid = int(r["telegram_user_id"])
+        lines.append(notify_state_line(ctx, lang, uid))
+        b.button(text=t(lang, "btn_ntf_test", uid=uid), callback_data=Ntf(act="test", uid=uid))
         b.button(
-            text=t(lang, "btn_remove_admin", uid=r["telegram_user_id"]),
-            callback_data=Set(act="admin_ask_rm", val=str(r["telegram_user_id"])),
+            text=t(lang, "btn_remove_admin", uid=uid),
+            callback_data=Set(act="admin_ask_rm", val=str(uid)),
         )
+    if not rows:
+        lines.append(t(lang, "admins_none"))
     b.adjust(1)
     b.row(back_button(lang).model_copy(update={"callback_data": Set(act="home").pack()}))
-    owners = ", ".join(str(o) for o in sorted(ctx.config.owner_ids))
-    await query.answer()
-    await show(query, t(lang, "admins_title", owners=owners, n=len(rows)), b.as_markup())
+    await answer_cb(query)
+    text = t(lang, "admins_title2") + "\n\n" + "\n".join(lines) + "\n\n" + t(lang, "admins_hint")
+    await show(query, text, b.as_markup())
+
+
+def notify_state_line(ctx: AppContext, lang: str, user_id: int) -> str:
+    state = ctx.notifier.state(user_id)
+    head, _, reason = state.partition(":")
+    label = t(lang, f"ntf_state_{head}", reason=t(lang, f"ntf_reason_{reason}", _default=reason))
+    line = f"• <code>{user_id}</code> — {label}"
+    failure = ctx.notifier.last_failure(user_id)
+    if failure is not None and head != "ok":
+        when = datetime.fromtimestamp(failure[1], ctx.config.tz).strftime("%d.%m %H:%M")
+        line += " " + t(lang, "ntf_last_failure", when=when)
+    return line
+
+
+@router.callback_query(Ntf.filter(F.act == "test"))
+async def notify_test(query: CallbackQuery, callback_data: Ntf, ctx: AppContext, lang: str, role: Role) -> None:
+    if role != Role.OWNER:
+        await query.answer(t(lang, "access_denied"), show_alert=True)
+        return
+    uid = callback_data.uid
+    if uid not in ctx.config.owner_ids and not ctx.admins.is_admin(uid):
+        await query.answer(t(lang, "err_expired"), show_alert=True)
+        return
+    result = await ctx.notifier.send_test(uid)
+    ctx.audit.log(query.from_user.id, "notify_test", f"user:{uid}", result=result or "ok")
+    text = t(lang, "ntf_test_ok", uid=uid) if not result else t(lang, f"ntf_test_fail_{result}", uid=uid)
+    await query.answer(plain_excerpt(text, 190), show_alert=True)
+    await admins_menu(query, ctx, lang, role)
 
 
 @router.callback_query(Set.filter(F.act == "admin_add"))
@@ -351,6 +423,38 @@ async def admin_remove(query: CallbackQuery, callback_data: Cfm, ctx: AppContext
 
 
 # ---- group (owner only) -----------------------------------------------------------
+def group_text(ctx: AppContext, lang: str, note: str = "") -> str:
+    chat_id = ctx.settings.group_chat_id
+    if chat_id is None:
+        body = t(lang, "grp_not_set")
+    else:
+        last = ctx.deliveries.last_sent_at()
+        body = t(
+            lang,
+            "grp_info",
+            title=html.escape(ctx.settings.get("group_title") or "—"),
+            chat_id=chat_id,
+            last=format_iso(ctx, last),
+        )
+    return (note + "\n\n" if note else "") + body
+
+
+def format_iso(ctx: AppContext, value: str | None) -> str:
+    dt = parse_iso(value)
+    return dt.astimezone(ctx.config.tz).strftime("%d.%m.%Y %H:%M") if dt else "—"
+
+
+def group_markup(ctx: AppContext, lang: str) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    if ctx.settings.group_chat_id is not None:
+        b.button(text=t(lang, "btn_group_check"), callback_data=Set(act="group_check"))
+        b.button(text=t(lang, "btn_grp_test"), callback_data=Grp(act="ask_test"))
+    b.button(text=t(lang, "btn_grp_help"), callback_data=Grp(act="help"))
+    b.adjust(1)
+    b.row(back_button(lang).model_copy(update={"callback_data": Set(act="home").pack()}))
+    return b.as_markup()
+
+
 @router.callback_query(Set.filter(F.act.in_({"group", "group_check"})))
 async def group_info(query: CallbackQuery, callback_data: Set, ctx: AppContext, lang: str, role: Role) -> None:
     if role != Role.OWNER:
@@ -365,12 +469,89 @@ async def group_info(query: CallbackQuery, callback_data: Set, ctx: AppContext, 
             ctx.audit.log(query.from_user.id, "group_migrated", f"chat:{check.new_chat_id}")
             chat_id = check.new_chat_id
             check = await ctx.gateway.check_group(chat_id)
+        if check.ok and check.title and check.title != ctx.settings.get("group_title"):
+            ctx.settings.set("group_title", check.title[:255], query.from_user.id)
+        # A failed check never erases the configured group (it may be a temporary API problem).
         note = t(lang, "group_check_ok") if check.ok else t(lang, f"group_problem_{check.problem}")
+    await answer_cb(query)
+    await show(query, group_text(ctx, lang, note), group_markup(ctx, lang))
+
+
+@router.callback_query(Grp.filter(F.act == "help"))
+async def group_help(query: CallbackQuery, lang: str, role: Role) -> None:
+    if role != Role.OWNER:
+        await query.answer(t(lang, "access_denied"), show_alert=True)
+        return
     b = InlineKeyboardBuilder()
-    b.button(text=t(lang, "btn_group_check"), callback_data=Set(act="group_check"))
+    b.row(back_button(lang).model_copy(update={"callback_data": Set(act="group").pack()}))
+    await answer_cb(query)
+    await show(query, t(lang, "grp_help"), b.as_markup())
+
+
+@router.callback_query(Grp.filter(F.act == "ask_test"))
+async def group_ask_test(query: CallbackQuery, ctx: AppContext, lang: str, role: Role) -> None:
+    if role != Role.OWNER:
+        await query.answer(t(lang, "access_denied"), show_alert=True)
+        return
+    chat_id = ctx.settings.group_chat_id
+    if chat_id is None:
+        await query.answer(t(lang, "grp_not_set_short"), show_alert=True)
+        return
+    b = InlineKeyboardBuilder()
+    b.button(text=t(lang, "btn_grp_test_send"), callback_data=Grp(act="test", ts=now_minutes()))
+    b.button(text=t(lang, "btn_cancel"), callback_data=Set(act="group"))
     b.adjust(1)
-    b.row(back_button(lang).model_copy(update={"callback_data": Set(act="home").pack()}))
-    await query.answer()
-    title = ctx.settings.get("group_title") or "—"
-    text = t(lang, "group_title_text", title=html.escape(title), chat_id=chat_id or "—")
-    await show(query, (note + "\n\n" + text) if note else text, b.as_markup())
+    await answer_cb(query)
+    title = html.escape(ctx.settings.get("group_title") or str(chat_id))
+    await show(query, t(lang, "grp_test_confirm", title=title), b.as_markup())
+
+
+@router.callback_query(Grp.filter(F.act == "test"))
+async def group_test(query: CallbackQuery, callback_data: Grp, ctx: AppContext, lang: str, role: Role) -> None:
+    if role != Role.OWNER:
+        await query.answer(t(lang, "access_denied"), show_alert=True)
+        return
+    chat_id = ctx.settings.group_chat_id
+    if chat_id is None or not is_fresh(callback_data.ts):
+        await query.answer(t(lang, "err_expired"), show_alert=True)
+        return
+    group_lang = ctx.settings.get("message_language") or "ru"
+    if group_lang not in ("ru", "uz"):
+        group_lang = "ru"
+    try:
+        await ctx.gateway.send_message(chat_id, t(group_lang, "grp_test_message"))
+    except NotDeliveredError as exc:
+        note = t(lang, "grp_test_failed", reason=t(lang, f"group_reason_{exc.reason}", _default=exc.reason))
+    except AmbiguousDeliveryError:
+        note = t(lang, "grp_test_uncertain")
+    else:
+        note = t(lang, "grp_test_sent")
+    ctx.audit.log(query.from_user.id, "group_test_message", f"chat:{chat_id}")
+    await answer_cb(query)
+    await show(query, group_text(ctx, lang, note), group_markup(ctx, lang))
+
+
+@router.callback_query(Grp.filter(F.act == "replace"))
+async def group_replace(query: CallbackQuery, callback_data: Grp, ctx: AppContext, lang: str, role: Role) -> None:
+    """Confirmation (in private chat) of /setgroup in a different group than the configured one."""
+    if role != Role.OWNER:
+        await query.answer(t(lang, "access_denied"), show_alert=True)
+        return
+    pending = ctx.settings.get("group_pending")
+    new_id, _, minute = pending.partition("|")
+    if not new_id or str(callback_data.ts) != minute or not is_fresh(callback_data.ts):
+        await query.answer(t(lang, "err_expired"), show_alert=True)
+        return
+    check = await ctx.gateway.check_group(int(new_id))
+    if check.problem and check.problem != "api_unavailable":
+        await query.answer(plain_excerpt(t(lang, f"group_problem_{check.problem}"), 190), show_alert=True)
+        return
+    with ctx.db.transaction():
+        old = ctx.settings.group_chat_id
+        ctx.settings.set("group_chat_id", new_id, query.from_user.id)
+        if check.title:
+            ctx.settings.set("group_title", check.title[:255], query.from_user.id)
+        ctx.settings.set("group_pending", "", query.from_user.id)
+        ctx.audit.log(query.from_user.id, "group_replaced", f"chat:{new_id}", previous=old)
+    await answer_cb(query, t(lang, "saved"))
+    await show(query, group_text(ctx, lang, t(lang, "grp_replaced")), group_markup(ctx, lang))

@@ -28,6 +28,7 @@ from .services.notifier import Notifier
 from .services.scheduler import Scheduler
 from .services.settings import SettingsService
 from .services.telegram_gateway import TelegramGateway
+from .services.telegram_retry import ApiHealth
 
 
 @dataclass
@@ -52,6 +53,7 @@ class AppContext:
     notifier: Notifier
     delivery: DeliveryService
     scheduler: Scheduler
+    api_health: ApiHealth = field(default_factory=ApiHealth)
     bot_username: str = ""
     started_monotonic: float = field(default_factory=time.monotonic)
 
@@ -77,6 +79,7 @@ def build_context(
     gateway: TelegramGateway,
     clock: Clock | None = None,
     gemini: GeminiClient | None = None,
+    api_health: ApiHealth | None = None,
 ) -> AppContext:
     clock = clock or Clock()
     tz = config.tz
@@ -121,4 +124,5 @@ def build_context(
         notifier=notifier,
         delivery=delivery,
         scheduler=scheduler,
+        api_health=api_health or ApiHealth(),
     )

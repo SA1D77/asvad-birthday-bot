@@ -15,9 +15,24 @@ LOG = logging.getLogger(__name__)
 
 # Telegram refuses to message a user who never pressed /start in the bot ("chat not found")
 # or who blocked it ("forbidden"). Retrying every notification is pointless and floods the
-# logs, so such recipients are muted for a while. Any message from them unmutes them at once.
+# logs, so such recipients are muted for a while. Any message from them, or a successful test
+# notification, unmutes them at once.
+#
+# "chat not found" is ambiguous: the id may be wrong, or the person never opened the bot. The
+# bot cannot tell these apart, and the UI says so instead of guessing.
 PERMANENT_REASONS = frozenset({"chat_not_found", "forbidden"})
 UNREACHABLE_MUTE_SECONDS = 6 * 3600
+
+
+def failure_category(reason: str) -> str:
+    """Owner-facing category for a delivery failure reason."""
+    if reason in PERMANENT_REASONS:
+        return reason
+    if reason == "rate_limited":
+        return "rate_limited"
+    if reason in ("connect_failed", "timeout", "network", "server_error", "api_unavailable"):
+        return "network"
+    return "other"
 
 
 class Notifier:
@@ -36,6 +51,8 @@ class Notifier:
         self._monotonic = monotonic
         self._last: dict[str, float] = {}
         self._unreachable: dict[int, tuple[str, float]] = {}  # user_id -> (reason, muted_until)
+        self._last_failure: dict[int, tuple[str, float]] = {}  # user_id -> (category, unix time)
+        self._last_ok: dict[int, float] = {}  # user_id -> unix time of the last delivered notification
 
     def recipients(self, owners_only: bool = False) -> list[int]:
         ids = set(self.owner_ids)
@@ -56,6 +73,43 @@ class Notifier:
         """Admins/owners that currently cannot receive notifications, with the Telegram reason."""
         wanted = set(self.recipients())
         return {uid: reason for uid, (reason, _) in self._unreachable.items() if uid in wanted}
+
+    def last_failure(self, user_id: int) -> tuple[str, float] | None:
+        return self._last_failure.get(user_id)
+
+    def last_ok(self, user_id: int) -> float | None:
+        return self._last_ok.get(user_id)
+
+    def state(self, user_id: int) -> str:
+        """ok | unreachable:<reason> | failing:<category> | unknown (nothing sent yet)."""
+        entry = self._unreachable.get(user_id)
+        if entry is not None:
+            return f"unreachable:{entry[0]}"
+        failure = self._last_failure.get(user_id)
+        ok = self._last_ok.get(user_id)
+        if failure is not None and (ok is None or failure[1] > ok):
+            return f"failing:{failure[0]}"
+        return "ok" if ok is not None else "unknown"
+
+    def _note_failure(self, user_id: int, reason: str) -> None:
+        self._last_failure[user_id] = (failure_category(reason), time.time())
+
+    async def send_test(self, user_id: int) -> str:
+        """Send a test notification to one recipient. Returns "" on success or a category."""
+        lang = self.lang(user_id)
+        try:
+            await self.gateway.send_message(user_id, t(lang, "notify_test"))
+        except NotDeliveredError as exc:
+            self._note_failure(user_id, exc.reason)
+            if exc.reason in PERMANENT_REASONS:
+                self._unreachable[user_id] = (exc.reason, self._monotonic() + UNREACHABLE_MUTE_SECONDS)
+            return failure_category(exc.reason)
+        except AmbiguousDeliveryError as exc:
+            self._note_failure(user_id, exc.reason)
+            return "network"
+        self._last_ok[user_id] = time.time()
+        self.mark_reachable(user_id)
+        return ""
 
     def _is_muted(self, user_id: int, now: float) -> bool:
         entry = self._unreachable.get(user_id)
@@ -94,7 +148,9 @@ class Notifier:
                     user_id, t(lang, text_key, **params), markup_factory(lang) if markup_factory else None
                 )
                 sent += 1
+                self._last_ok[user_id] = time.time()
             except NotDeliveredError as exc:
+                self._note_failure(user_id, exc.reason)
                 if exc.reason in PERMANENT_REASONS:
                     was_known = user_id in self._unreachable
                     self._unreachable[user_id] = (exc.reason, now + UNREACHABLE_MUTE_SECONDS)
@@ -110,6 +166,7 @@ class Notifier:
                     LOG.warning("Admin notification to %s not delivered (%s)", user_id, exc.reason)
             except AmbiguousDeliveryError as exc:
                 transient_failure = True
+                self._note_failure(user_id, exc.reason)
                 LOG.warning("Admin notification to %s may not have been delivered (%s)", user_id, exc.reason)
         if sent == 0 and transient_failure:
             if previous is None:

@@ -8,7 +8,22 @@ Design notes
 * The archive is inspected *before* openpyxl touches it (ZIP-bomb, macro and
   structure checks). ``defusedxml`` is installed, so openpyxl parses XML safely.
 * Values are read with ``data_only=True`` (cached values), formulas are never
-  evaluated.
+  evaluated. A formula without a cached value reads as an empty cell, so it can never
+  become employee data.
+
+Two phases (v2.1.1)
+-------------------
+``analyze_workbook`` reads every worksheet *separately* and classifies it (monthly sheet,
+general list, empty, unusable) together with its visibility, hidden rows and filters.
+Nothing is combined at this stage. ``WorkbookAnalysis.select`` then builds the dataset from
+exactly the worksheets the administrator chose: duplicates and conflicting dates are only
+detected inside that selection, so a problem in an unselected sheet never blocks a valid one.
+General employee lists and monthly sheets are never combined silently.
+
+Visibility: hidden and "very hidden" worksheets and hidden rows (including rows hidden by a
+saved Excel filter) are excluded unless the administrator explicitly includes them. Filter
+*criteria* are never evaluated; when a sheet has an active filter but no saved hidden rows,
+the visible row set cannot be determined reliably and the selection is flagged as uncertain.
 """
 
 from __future__ import annotations
@@ -60,6 +75,11 @@ class ParsedRecord:
     greeting_name: str
     month: int
     day: int
+    hidden: bool = False
+
+    @property
+    def identity(self) -> tuple[str, int, int]:
+        return (self.name_key, self.month, self.day)
 
 
 @dataclass(frozen=True)
@@ -68,10 +88,13 @@ class RowIssue:
     row: int
     code: str
     name: str = ""
+    hidden: bool = False
 
 
 @dataclass
 class ParseResult:
+    """The dataset of one explicit worksheet selection."""
+
     records: list[ParsedRecord] = field(default_factory=list)
     errors: list[RowIssue] = field(default_factory=list)
     warnings: list[RowIssue] = field(default_factory=list)
@@ -81,6 +104,152 @@ class ParseResult:
     sheets_skipped: list[str] = field(default_factory=list)
     rows_seen: int = 0
     headings_skipped: int = 0
+    hidden_rows: int = 0  # data rows hidden in Excel inside the selected sheets
+    hidden_included: bool = False
+    filter_uncertain: bool = False  # an active filter whose visible rows cannot be determined
+    per_sheet: list[tuple[str, int]] = field(default_factory=list)  # (sheet, unique valid records)
+    source: str = "all"
+
+    @property
+    def valid_rows(self) -> int:
+        return len(self.records) + len(self.duplicates) + sum(1 for c in self.conflicts if c.code == "conflict_dates")
+
+    @property
+    def needs_acknowledgement(self) -> bool:
+        """Hidden data was included or visibility is uncertain: confirm explicitly."""
+        return self.filter_uncertain or (self.hidden_included and self.hidden_rows > 0)
+
+
+SHEET_MONTHLY = "monthly"
+SHEET_GENERAL = "general"
+SHEET_EMPTY = "empty"
+SHEET_UNUSABLE = "unusable"
+
+
+@dataclass
+class SheetInfo:
+    index: int
+    title: str
+    state: str  # "visible" | "hidden" | "veryHidden"
+    kind: str
+    month: int | None
+    header_row: int | None = None
+    records: list[ParsedRecord] = field(default_factory=list)
+    errors: list[RowIssue] = field(default_factory=list)
+    warnings: list[RowIssue] = field(default_factory=list)
+    rows_seen: int = 0
+    headings_skipped: int = 0
+    hidden_rows: int = 0
+    filter_active: bool = False
+    filter_uncertain: bool = False
+
+    @property
+    def visible(self) -> bool:
+        return self.state == "visible"
+
+    @property
+    def usable(self) -> bool:
+        return self.kind in (SHEET_MONTHLY, SHEET_GENERAL)
+
+    def unique_count(self, include_hidden: bool = False) -> int:
+        return len({r.identity for r in self.records if include_hidden or not r.hidden})
+
+
+@dataclass
+class WorkbookAnalysis:
+    sheets: list[SheetInfo] = field(default_factory=list)
+
+    def _usable(self, include_hidden: bool) -> list[SheetInfo]:
+        return [s for s in self.sheets if s.usable and (s.visible or include_hidden)]
+
+    def monthly(self, include_hidden: bool = False) -> list[int]:
+        return [s.index for s in self._usable(include_hidden) if s.kind == SHEET_MONTHLY]
+
+    def general(self, include_hidden: bool = False) -> list[int]:
+        return [s.index for s in self._usable(include_hidden) if s.kind == SHEET_GENERAL]
+
+    def all_usable(self, include_hidden: bool = False) -> list[int]:
+        return [s.index for s in self._usable(include_hidden)]
+
+    @property
+    def hidden_sheets(self) -> list[SheetInfo]:
+        return [s for s in self.sheets if not s.visible and s.usable]
+
+    @property
+    def hidden_rows(self) -> int:
+        return sum(s.hidden_rows for s in self.sheets if s.usable and s.visible)
+
+    @property
+    def has_hidden_data(self) -> bool:
+        return bool(self.hidden_sheets) or self.hidden_rows > 0
+
+    @property
+    def filter_uncertain(self) -> bool:
+        return any(s.filter_uncertain for s in self.sheets if s.usable)
+
+    def recommended(self) -> str | None:
+        """Suggested source: monthly sheets when the workbook has both kinds. Never auto-applied."""
+        if self.monthly() and self.general():
+            return "monthly"
+        return None
+
+    def select(
+        self, indices: list[int] | tuple[int, ...], include_hidden: bool = False, source: str = "custom"
+    ) -> ParseResult:
+        """Build the dataset of exactly the chosen worksheets (workbook order)."""
+        chosen = set(indices)
+        result = ParseResult(hidden_included=include_hidden, source=source)
+        seen: dict[tuple[str, int, int], ParsedRecord] = {}
+        by_name: dict[str, list[ParsedRecord]] = {}
+        for sheet in self.sheets:
+            if sheet.index not in chosen or not sheet.usable or (not sheet.visible and not include_hidden):
+                result.sheets_skipped.append(sheet.title)
+                continue
+            result.sheets_used.append(sheet.title)
+            result.rows_seen += sheet.rows_seen
+            result.headings_skipped += sheet.headings_skipped
+            result.hidden_rows += sheet.hidden_rows
+            result.filter_uncertain = result.filter_uncertain or sheet.filter_uncertain
+            if not sheet.visible:
+                result.warnings.append(RowIssue(sheet.title, 0, "sheet_hidden_included"))
+            for issue in sheet.errors:
+                if include_hidden or not issue.hidden:
+                    result.errors.append(issue)
+            for issue in sheet.warnings:
+                if include_hidden or not issue.hidden:
+                    result.warnings.append(issue)
+            if sheet.filter_uncertain:
+                result.warnings.append(RowIssue(sheet.title, 0, "filter_uncertain"))
+            sheet_unique: set[tuple[str, int, int]] = set()
+            for rec in sheet.records:
+                if rec.hidden and not include_hidden:
+                    continue
+                sheet_unique.add(rec.identity)
+                previous = seen.get(rec.identity)
+                if previous is not None:
+                    code = "duplicate" if previous.sheet == rec.sheet else "duplicate_other_sheet"
+                    result.duplicates.append(RowIssue(rec.sheet, rec.row, code, rec.full_name[:60]))
+                    continue
+                seen[rec.identity] = rec
+                by_name.setdefault(rec.name_key, []).append(rec)
+            result.per_sheet.append((sheet.title, len(sheet_unique)))
+        # Conflicts: the same normalized name with different birthdays inside this selection.
+        conflicted: set[str] = set()
+        for key, recs in by_name.items():
+            if len({(r.month, r.day) for r in recs}) > 1:
+                conflicted.add(key)
+                for r in recs:
+                    result.conflicts.append(RowIssue(r.sheet, r.row, "conflict_dates", r.full_name[:60]))
+        result.records = [r for r in seen.values() if r.name_key not in conflicted]
+        return result
+
+    def select_source(self, source: str, include_hidden: bool = False) -> ParseResult:
+        indices = {
+            "monthly": self.monthly,
+            "general": self.general,
+            "all": self.all_usable,
+        }[source](include_hidden)
+        return self.select(indices, include_hidden, source)
 
 
 # ---------------------------------------------------------------------------
@@ -217,8 +386,15 @@ def parse_date_text(text: str, today: date) -> DateParts | None:
     return None
 
 
-def parse_cell_date(value: Any, epoch: datetime, today: date) -> DateParts | None:
-    """Interpret one cell as (part of) a date. Returns None for empty/unparseable cells."""
+AMBIGUOUS = DateParts(None, None, None)
+
+
+def parse_cell_date(value: Any, epoch: datetime, today: date, role: str = "any") -> DateParts | None:
+    """Interpret one cell as (part of) a date. Returns None for empty cells.
+
+    ``role`` is the column the cell comes from ("birth", "month", "year" or "any"). A bare small
+    number in a full birth-date column could be a day or a month, so it is rejected there.
+    """
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if isinstance(value, datetime):
@@ -231,7 +407,7 @@ def parse_cell_date(value: Any, epoch: datetime, today: date) -> DateParts | Non
         if float(value).is_integer() and 1900 <= value <= today.year:
             return DateParts(None, None, int(value))
         if float(value).is_integer() and 1 <= value <= 12:
-            return DateParts(None, int(value), None)
+            return DateParts(None, int(value), None) if role != "birth" else AMBIGUOUS
         if 3000 < value < 80_000:
             converted = from_excel(value, epoch)
             if isinstance(converted, datetime):
@@ -252,13 +428,31 @@ def _day_from_cell(value: Any) -> int | None:
     return None
 
 
+class DateConflict(ValueError):
+    """Two columns disagree about the same date component (never silently resolved)."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _merge_component(current: int | None, new: int | None, code: str) -> int | None:
+    if new is None:
+        return current
+    if current is not None and current != new:
+        raise DateConflict(code)
+    return new
+
+
 def _combine(cols: _Columns, values: list[Any], epoch: datetime, today: date) -> DateParts | None:
+    """Combine the date columns of one row. Raises ``DateConflict`` on contradictions."""
+
     def cell(i: int | None) -> Any:
         return values[i] if i is not None and i < len(values) else None
 
-    birth = parse_cell_date(cell(cols.birth), epoch, today)
-    month_part = parse_cell_date(cell(cols.month), epoch, today)
-    year_part = parse_cell_date(cell(cols.year), epoch, today)
+    birth = parse_cell_date(cell(cols.birth), epoch, today, "birth")
+    month_part = parse_cell_date(cell(cols.month), epoch, today, "month")
+    year_part = parse_cell_date(cell(cols.year), epoch, today, "year")
     explicit_day = _day_from_cell(cell(cols.day))
 
     if birth is None and month_part is None and explicit_day is None:
@@ -267,16 +461,12 @@ def _combine(cols: _Columns, values: list[Any], epoch: datetime, today: date) ->
     for part in (birth, month_part):
         if part is None:
             continue
-        if part.day is not None and day is None:
-            day = part.day
-        if part.month is not None and month is None:
-            month = part.month
-        if part.year is not None and year is None:
-            year = part.year
-    if explicit_day is not None and day is None:
-        day = explicit_day
-    if year is None and year_part is not None and year_part.year is not None:
-        year = year_part.year
+        day = _merge_component(day, part.day, "date_day_conflict")
+        month = _merge_component(month, part.month, "date_month_conflict")
+        year = _merge_component(year, part.year, "date_year_conflict")
+    day = _merge_component(day, explicit_day, "date_day_conflict")
+    if year_part is not None:
+        year = _merge_component(year, year_part.year, "date_year_conflict")
     return DateParts(day, month, year)
 
 
@@ -346,7 +536,37 @@ def _sheet_month(title: str) -> int | None:
     return None
 
 
-def parse_workbook(data: bytes, *, max_bytes: int, today: date) -> ParseResult:
+_FOOTER_WORDS = {"итого", "итог", "всего", "total", "jami", "жами", "примечание", "izoh"}
+
+
+def _sheet_has_content(ws: Worksheet) -> bool:
+    for raw in ws.iter_rows(max_col=MAX_COLUMNS, values_only=True):
+        if any(v is not None and str(v).strip() for v in raw):
+            return True
+    return False
+
+
+def _hidden_rows(ws: Worksheet) -> set[int]:
+    return {idx for idx, dim in ws.row_dimensions.items() if getattr(dim, "hidden", False)}
+
+
+def _filter_state(ws: Worksheet, hidden: set[int]) -> tuple[bool, bool]:
+    """(filter_active, filter_uncertain). Criteria are never evaluated, only saved row visibility."""
+    auto = ws.auto_filter
+    if not auto or not auto.ref or not auto.filterColumn:
+        return False, False
+    try:
+        from openpyxl.utils.cell import range_boundaries
+
+        _, min_row, _, max_row = range_boundaries(auto.ref)
+    except (ValueError, TypeError):
+        return True, True
+    inside = [r for r in hidden if (min_row or 0) < r <= (max_row or r)]
+    return True, not inside
+
+
+def analyze_workbook(data: bytes, *, max_bytes: int, today: date) -> WorkbookAnalysis:
+    """Read every worksheet separately. Nothing is combined here (see ``WorkbookAnalysis.select``)."""
     inspect_archive(data, max_bytes)
     try:
         wb = load_workbook(io.BytesIO(data), read_only=False, data_only=True, keep_links=False, keep_vba=False)
@@ -355,21 +575,23 @@ def parse_workbook(data: bytes, *, max_bytes: int, today: date) -> ParseResult:
     except Exception as exc:  # openpyxl raises many types for corrupt files
         raise SpreadsheetError("file_corrupt") from exc
 
-    result = ParseResult()
-    seen: dict[tuple[str, int, int], ParsedRecord] = {}
-    by_name: dict[str, list[ParsedRecord]] = {}
+    analysis = WorkbookAnalysis()
+    total_records = 0
     try:
         if len(wb.worksheets) > MAX_SHEETS:
             raise SpreadsheetError("file_too_many_sheets")
-        for ws in wb.worksheets:
-            if ws.sheet_state == "veryHidden":
-                result.sheets_skipped.append(ws.title)
-                continue
+        for index, ws in enumerate(wb.worksheets):
             if ws.max_row > MAX_ROWS_PER_SHEET:
                 raise SpreadsheetError("file_too_many_rows")
+            state = ws.sheet_state if ws.sheet_state in ("hidden", "veryHidden") else "visible"
+            sheet = SheetInfo(
+                index=index, title=ws.title, state=state, kind=SHEET_UNUSABLE, month=_sheet_month(ws.title)
+            )
+            analysis.sheets.append(sheet)
+            hidden = _hidden_rows(ws)
+            sheet.filter_active, sheet.filter_uncertain = _filter_state(ws, hidden)
             cols: _Columns | None = None
             header_values: list[str] = []
-            sheet_month = _sheet_month(ws.title)
             for row_idx, raw in enumerate(ws.iter_rows(max_col=MAX_COLUMNS, values_only=True), start=1):
                 values = list(raw)
                 if cols is None:
@@ -377,91 +599,103 @@ def parse_workbook(data: bytes, *, max_bytes: int, today: date) -> ParseResult:
                         break
                     cols = _detect_columns(_merged_header_values(ws, row_idx, values))
                     if cols is not None:
+                        sheet.header_row = row_idx
                         header_values = [_norm_header(v) for v in values]
                     continue
                 if not any(v is not None and str(v).strip() for v in values):
                     continue
-                result.rows_seen += 1
                 if [_norm_header(v) for v in values] == header_values:
-                    result.headings_skipped += 1  # repeated header row
+                    sheet.headings_skipped += 1  # repeated header row
                     continue
-                _parse_row(ws.title, row_idx, values, cols, wb.epoch, today, sheet_month, result, seen, by_name)
-                if len(seen) > MAX_RECORDS:
+                row_hidden = row_idx in hidden
+                sheet.rows_seen += 1
+                if row_hidden:
+                    sheet.hidden_rows += 1
+                _parse_row(sheet, row_idx, values, cols, wb.epoch, today, row_hidden)
+                if total_records + len(sheet.records) > MAX_RECORDS:
                     raise SpreadsheetError("file_too_many_rows")
-            if cols is None:
-                result.sheets_skipped.append(ws.title)
+            total_records += len(sheet.records)
+            if cols is not None:
+                sheet.kind = SHEET_MONTHLY if sheet.month is not None else SHEET_GENERAL
+            elif not _sheet_has_content(ws):
+                # An empty monthly sheet (e.g. nobody born in April) is valid, not corrupt.
+                sheet.kind = SHEET_MONTHLY if sheet.month is not None else SHEET_EMPTY
             else:
-                result.sheets_used.append(ws.title)
-                if ws.sheet_state == "hidden":
-                    result.warnings.append(RowIssue(ws.title, 0, "sheet_hidden"))
+                sheet.kind = SHEET_UNUSABLE
     finally:
         wb.close()
+    return analysis
 
-    # Conflicts: same person name with different birthdays inside one file.
-    conflicted: set[str] = set()
-    for key, recs in by_name.items():
-        if len({(r.month, r.day) for r in recs}) > 1:
-            conflicted.add(key)
-            for r in recs:
-                result.conflicts.append(RowIssue(r.sheet, r.row, "conflict_dates", r.full_name))
-    result.records = [r for r in seen.values() if r.name_key not in conflicted]
-    return result
+
+def parse_workbook(data: bytes, *, max_bytes: int, today: date) -> ParseResult:
+    """All visible usable worksheets combined (used where no explicit choice exists)."""
+    return analyze_workbook(data, max_bytes=max_bytes, today=today).select_source("all")
 
 
 def _parse_row(
-    sheet: str,
+    sheet: SheetInfo,
     row_idx: int,
     values: list[Any],
     cols: _Columns,
     epoch: datetime,
     today: date,
-    sheet_month: int | None,
-    result: ParseResult,
-    seen: dict[tuple[str, int, int], ParsedRecord],
-    by_name: dict[str, list[ParsedRecord]],
+    hidden: bool,
 ) -> None:
+    title = sheet.title
     raw_name = values[cols.name] if cols.name < len(values) else None
     display = normalize_display_name(raw_name)
-    parts = _combine(cols, values, epoch, today)
     others = [v for i, v in enumerate(values) if i != cols.name and v is not None and str(v).strip()]
 
+    def error(code: str, name: str = "") -> None:
+        sheet.errors.append(RowIssue(title, row_idx, code, name[:60], hidden))
+
+    try:
+        parts = _combine(cols, values, epoch, today)
+    except DateConflict as exc:
+        if display:
+            error(exc.code, display)
+        return
     if parts is None:
         if not display:
             return
-        if not others and (len(display.split()) < 2 or _sheet_month(display) is not None or validate_name(display)):
-            result.headings_skipped += 1  # section heading such as "Декабрь"
+        first_word = display.split()[0].casefold().strip(":")
+        if first_word in _FOOTER_WORDS:
+            sheet.headings_skipped += 1  # totals / footnotes
             return
-        result.errors.append(RowIssue(sheet, row_idx, "date_missing", display[:60]))
+        if not others and (len(display.split()) < 2 or _sheet_month(display) is not None or validate_name(display)):
+            sheet.headings_skipped += 1  # section heading such as "Декабрь"
+            return
+        error("date_missing", display)
         return
     if not display:
-        result.errors.append(RowIssue(sheet, row_idx, "name_empty"))
+        error("name_empty")
+        return
+    if display.split()[0].casefold().strip(":") in _FOOTER_WORDS:
+        sheet.headings_skipped += 1
         return
     name_error = validate_name(display)
     if name_error:
-        result.errors.append(RowIssue(sheet, row_idx, name_error, display[:60]))
+        error(name_error, display)
         return
     date_error = validate_date_parts(parts, today)
     if date_error:
-        result.errors.append(RowIssue(sheet, row_idx, date_error, display[:60]))
+        error(date_error, display)
         return
     assert parts.day is not None and parts.month is not None
     if len(display.split()) < 2:
-        result.warnings.append(RowIssue(sheet, row_idx, "name_single_word", display[:60]))
-    if sheet_month is not None and sheet_month != parts.month:
-        result.warnings.append(RowIssue(sheet, row_idx, "sheet_month_mismatch", display[:60]))
-
-    record = ParsedRecord(
-        sheet=sheet,
-        row=row_idx,
-        full_name=display,
-        name_key=name_key(display),
-        greeting_name=derive_greeting_name(display)[:60],
-        month=parts.month,
-        day=parts.day,
+        sheet.warnings.append(RowIssue(title, row_idx, "name_single_word", display[:60], hidden))
+    if sheet.month is not None and sheet.month != parts.month:
+        # Flagged, never silently "corrected": the date in the row is kept as written.
+        sheet.warnings.append(RowIssue(title, row_idx, "sheet_month_mismatch", display[:60], hidden))
+    sheet.records.append(
+        ParsedRecord(
+            sheet=title,
+            row=row_idx,
+            full_name=display,
+            name_key=name_key(display),
+            greeting_name=derive_greeting_name(display)[:60],
+            month=parts.month,
+            day=parts.day,
+            hidden=hidden,
+        )
     )
-    identity = (record.name_key, record.month, record.day)
-    if identity in seen:
-        result.duplicates.append(RowIssue(sheet, row_idx, "duplicate", display[:60]))
-        return
-    seen[identity] = record
-    by_name.setdefault(record.name_key, []).append(record)

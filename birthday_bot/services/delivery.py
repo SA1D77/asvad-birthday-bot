@@ -331,6 +331,16 @@ class DeliveryService:
             return ProcessResult("awaiting_approval")
 
         # ---- gates verified immediately before publication ----
+        # Text generation awaited Gemini: the employee may have been deactivated, the list replaced
+        # or the birthday edited meanwhile. Re-read and re-check right before claiming.
+        current = self.employees.get(d.employee_id)
+        if current is None or not current.is_active:
+            self.deliveries.transition(d.id, from_statuses=OPEN, to=S.SKIPPED, status_reason="employee_inactive")
+            return ProcessResult("skipped", "employee_inactive")
+        current_occasion = occasion_date_for(current, d.year, self.settings.get("feb29_policy"))
+        if current_occasion is None or current_occasion.isoformat() != d.occasion_date:
+            self.deliveries.transition(d.id, from_statuses=OPEN, to=S.CANCELLED, status_reason="birthday_changed")
+            return ProcessResult("cancelled", "birthday_changed")
         chat_id = self.settings.group_chat_id
         if chat_id is None:
             return await self._defer(d, "group_not_configured", "notify_group_missing")
@@ -396,7 +406,16 @@ class DeliveryService:
             images = self.images.active()
             if images and len(text) <= CAPTION_LIMIT:
                 image = self.rng.choice(images)
-                return await self.gateway.send_photo(chat_id, image["file_id"], text)
+                try:
+                    return await self.gateway.send_photo(chat_id, image["file_id"], text)
+                except NotDeliveredError as exc:
+                    if exc.reason != "bad_image":
+                        raise
+                    # Telegram definitively rejected the stored file id (nothing was published), so a
+                    # text-only greeting is safe. An *uncertain* photo send is never followed by text.
+                    self.images.deactivate(int(image["id"]))
+                    self.audit.log(None, "image_disabled_invalid", f"image:{image['id']}")
+                    LOG.warning("Birthday image %s is no longer valid; disabled, sending text only", image["id"])
         return await self.gateway.send_message(chat_id, text)
 
     # ---- administrator actions --------------------------------------------

@@ -20,6 +20,7 @@ from .db import Database
 from .logging_setup import register_secret, setup_logging
 from .migrations import has_user_data, migrate
 from .services.telegram_gateway import AiogramGateway
+from .services.telegram_retry import ApiHealth
 
 LOG = logging.getLogger("birthday_bot")
 
@@ -75,9 +76,10 @@ async def run() -> None:
         LOG.critical("Database integrity check failed; restore a backup (see DEPLOY_RU.md)")
         raise SystemExit(3)
 
-    bot = AiogramGateway.make_bot(config.bot_token)
+    health = ApiHealth()
+    bot = AiogramGateway.make_bot(config.bot_token, health)
     gateway = AiogramGateway(bot)
-    ctx = build_context(config, db, gateway)
+    ctx = build_context(config, db, gateway, api_health=health)
 
     def backup_before_migration(_pending: list[Any]) -> None:
         if has_user_data(db):
